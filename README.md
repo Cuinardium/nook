@@ -118,39 +118,52 @@ must share the daemon. The host needs Node 24 — `eve build` exits with
 the Docker CLI and daemon, and network access (the sandbox `prepare` runs
 `apt-get`).
 
-On the host:
+Nook runs on the rootless Docker daemon of the host user `nook`. Everything
+below runs as that user: `ssh nook` from the host (`/home/nook/nook` holds the
+compose file and `.env`, `src/` the clone). From another account, prefix
+Docker commands with `--context nook`.
+
+Every deploy wipes all sessions (step 3). Before deploying, have each user push
+their ledger from the bot: the working clone lives in the session's sandbox, so
+the wipe takes uncommitted edits and unpushed commits with it.
 
 ```sh
-cd ~/services/nook/src
+ssh nook
+cd ~/nook/src
+
+# 1. Build the new version.
 git pull
 npm ci
-npx eve build          # prepares the sandbox template in the host daemon
+npx eve build          # prepares the sandbox template in the nook daemon
 docker build -t nook . # packages .output into the app image
 cd ..
-docker compose up -d   # or the docker run below
+
+# 2. Stop the bot.
+docker compose down
+
+# 3. Nuke all sessions: back them up, then wipe the session store and the
+#    session sandboxes. Sandbox containers are labelled eve.sandbox=1, so
+#    this touches only eve's own containers.
+docker run --rm -v nook_workflows:/sessions -v ~/nook/backups:/out alpine \
+  tar czf "/out/nook-workflows-$(date +%Y%m%d-%H%M%S).tgz" -C /sessions .
+docker run --rm -v nook_workflows:/sessions alpine \
+  find /sessions -mindepth 1 -delete
+docker ps -aq --filter label=eve.sandbox=1 | xargs -r docker rm -f
+
+# 4. Start it, then smoke-test a conversation from Telegram.
+docker compose up -d
 ```
+
+Wiping every session clears whatever a session got stuck on: a pending
+approval whose buttons no longer settle it, a session tied to an older
+deployment's identity or eve version, a sandbox whose clone diverged. The next
+Telegram message starts a fresh session with a clean clone and a clean context.
+The user registry lives on its own volume (`/data/nook.db`) and is untouched.
 
 ### Upgrading eve
 
-The working clone of the ledger lives in each session's sandbox container, so
-an upgrade must not take local work with it. In order:
-
-```sh
-# 1. From the bot: push the ledger, and confirm the remote is clean.
-# 2. Keep a copy of the old sessions and the activity trail, then wipe.
-docker compose down
-docker run --rm -v nook_workflows:/sessions -v /tmp:/out alpine \
-  tar czf /out/nook-workflows-pre-upgrade.tgz -C /sessions .
-docker run --rm -v nook_workflows:/sessions alpine sh -c 'rm -rf /sessions/*'
-docker rm -f $(docker ps -aq --filter label=eve.sandbox=1)  # session sandboxes
-
-# 3. Build and start the new version, then smoke-test a conversation.
-npx eve build && docker build -t nook . && docker compose up -d
-```
-
-Sessions are disposable here: the next Telegram message starts a fresh one with
-a clean clone and a clean context. Sandbox containers are labelled
-`eve.sandbox=1`, so the prune only touches eve's own containers.
+An eve upgrade is a normal deploy: the session wipe in step 3 is what makes it
+safe. Push every ledger first.
 
 `eve build` leaves the template in the daemon, so `eve start` finds it with no
 artifact transport, and later builds reuse it unless the sandbox definition, the
@@ -187,8 +200,8 @@ docker run -d --name nook -p 3000:3000 \
 ```
 
 Both mounts matter: `/app/.eve/.workflow-data` holds the sessions and
-`/app/.eve` holds the sandbox cache. Restarts and image rebuilds keep them; an
-**eve upgrade does not**. A run belongs to the eve version that created it, so
+`/app/.eve` holds the sandbox cache. Restarts keep them; a deploy wipes the
+sessions on purpose (step 3), and an **eve upgrade could not keep them anyway**. A run belongs to the eve version that created it, so
 the next message retires the old session and starts a fresh one, and that
 conversation's history is gone. Since eve 0.83 the retirement is automatic, and a
 session whose recorded sandbox no longer matches the prepared template starts a
@@ -198,7 +211,7 @@ On eve 1.0 a session from 0.69–0.83 moves to the new deployment on its next
 message instead of starting over: eve compacts the earlier conversation into a
 summary and resets remembered approvals and usage limits. Checkpoints go to v19,
 so an older deployment refuses to take a session back. nook does not rely on
-that migration — the upgrade wipes the volume, which makes the rollback a wipe
+that migration — every deploy wipes the volume, which makes the rollback a wipe
 and redeploy too. **Push the ledger before an upgrade**: the working clone lives
 in the session's sandbox container, so a wiped session takes uncommitted edits
 and unpushed commits with it.
