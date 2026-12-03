@@ -1,4 +1,5 @@
 import {
+  defaultTelegramAuth,
   telegramChannel,
   type TelegramHandle,
   type TelegramInboundResult,
@@ -145,15 +146,18 @@ export default telegramChannel({
       return null;
     }
 
+    // Keep eve's Telegram identity as the principal. Approval buttons are
+    // authenticated by eve with this same projection and never pass through
+    // onMessage; a custom principal here would make the person's text and
+    // their button presses two different callers, and text from a "different
+    // caller" waits behind a paused turn that only a button can resume. The
+    // registry user is resolved from this identity (lib/caller.ts).
+    const auth = defaultTelegramAuth(message);
+    if (!auth) {
+      return null;
+    }
     return {
-      auth: {
-        authenticator: "telegram",
-        principalType: "user",
-        principalId: user.principalId,
-        attributes: {
-          telegramUserId: user.telegramUserId,
-        },
-      },
+      auth,
       title: `nook: ${user.principalId}`,
     };
   },

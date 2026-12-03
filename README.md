@@ -13,6 +13,7 @@ Nook is a personal bookkeeping assistant on Telegram, built with the [eve](https
 - **Hooks**: `agent/hooks/audit.ts` writes the activity trail to stdout; `agent/hooks/owner.ts` captures the session owner.
 - **Skill**: `agent/skills/hledger-entry` holds the journal-writing conventions.
 - **Users**: allowlisted principals map Telegram IDs to ledger repos (`NOOK_USERS`), managed with `node scripts/users.ts list|add|remove`.
+- **Identity**: the eve principal is eve's own Telegram identity (`telegram:<userId>`, from `defaultTelegramAuth`), the same one eve gives approval-button presses. The registry user (`cuini`, …) is resolved from it in `agent/lib/caller.ts`; it is never stamped over the principal, because a person whose text and buttons are two principals deadlocks on a pending approval. Audit rows still log `principalId` as the registry user.
 
 ## Logs
 

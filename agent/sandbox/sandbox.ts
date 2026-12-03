@@ -4,7 +4,7 @@ import { parseSandboxReadiness } from "../lib/audit-fields";
 import { getConfig } from "../lib/config";
 import { gitAuthFlag, withForgeCredentials } from "../lib/forge";
 import { log } from "../lib/log";
-import { getUserByPrincipal } from "../lib/users";
+import { nookUserOf } from "../lib/caller";
 
 export const environment = DockerSandbox.environment({
   env: {
@@ -45,17 +45,18 @@ export const environment = DockerSandbox.environment({
 export default defineSandbox(async ({ session }) => {
   const sandbox = await environment.open();
 
-  const principal = session.auth.current?.principalId;
-  if (!principal) {
+  const caller = session.auth.current?.principalId;
+  if (!caller) {
     throw new Error("sandbox: session has no authenticated principal");
   }
 
-  const user = getUserByPrincipal(principal);
+  const user = nookUserOf(session.auth.current);
   if (!user) {
     throw new Error(
-      `sandbox: refusing session for unregistered principal ${principal}`,
+      `sandbox: refusing session for unregistered principal ${caller}`,
     );
   }
+  const principal = user.principalId;
 
   // Clean repo start. The clone runs with per-operation credential
   // injection (lib/forge): nothing auth-related persists in the container,

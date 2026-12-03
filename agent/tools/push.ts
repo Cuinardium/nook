@@ -9,7 +9,7 @@ import {
 } from "../lib/ledger-repo.ts";
 import type { LogFields } from "../lib/log.ts";
 import { sessionOwner } from "../lib/owner.ts";
-import { getUserByPrincipal } from "../lib/users.ts";
+import { resolveToolUser, telegramUserIdOf } from "../lib/caller.ts";
 
 /**
  * The only door to the network. Local git (add, commit, rebase --continue…)
@@ -54,16 +54,13 @@ export default defineTool({
   approval: {
     request: always(),
     prompt: () => "Confirmar push\n\nPusheo los commits pendientes al remoto.",
-    // Telegram re-authenticates button presses with eve's default projection
-    // (`telegram:<userId>`, attributes.user_id), which never equals the nook
-    // principal stamped on the requesting message. Compare the Telegram ids
-    // instead of the full principal so the owner's own press isn't rejected.
+    // Only the requester may settle the push. Messages and button presses
+    // both carry eve's Telegram identity (channels/telegram.ts), so the
+    // verified Telegram ids of both sides must match.
     response: ({ request, response }) => {
-      const requester = request.principal?.attributes.telegramUserId;
-      const responder = response.principal.attributes.user_id;
-      return requester !== undefined &&
-        requester !== null &&
-        String(responder) === String(requester)
+      const requester = telegramUserIdOf(request.principal);
+      const responder = telegramUserIdOf(response.principal);
+      return requester !== null && responder === requester
         ? { status: "allowed" }
         : {
             status: "rejected",
@@ -75,19 +72,11 @@ export default defineTool({
     // Credentials are injected per operation (post-approval); resolving the
     // user here means a removed principal fails closed before any git work.
     // Fall back to the captured owner when the turn carries no session auth.
-    const principalId =
-      ctx.session.auth.current?.principalId ?? sessionOwner.get();
-
-    if (!principalId) {
-      throw new Error("push: no se pudo resolver el principal de la sesión");
-    }
-
-    const user = getUserByPrincipal(principalId);
-    if (!user) {
-      throw new Error(
-        `push: el principal ${principalId} no está en el registro de usuarios`,
-      );
-    }
+    const user = resolveToolUser(
+      "push",
+      ctx.session.auth.current,
+      sessionOwner.get(),
+    );
 
     const sb = await ctx.getSandbox();
     return await pushPending(sb, user);

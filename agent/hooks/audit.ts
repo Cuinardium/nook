@@ -9,6 +9,7 @@ import {
   summarizeToolOutput,
   truncateText,
 } from "../lib/audit-fields";
+import { nookUserOf, registryLabelOf } from "../lib/caller";
 import { log, type LogFields } from "../lib/log";
 import { sessionOwner } from "../lib/owner";
 import { auditProjection as pushAudit } from "../tools/push";
@@ -88,13 +89,21 @@ function responderPrincipal(
   ctx: HookContext,
   deliveryId: string,
 ): string | undefined {
-  return delivery(ctx.view, deliveryId)?.principal?.id;
+  const id = delivery(ctx.view, deliveryId)?.principal?.id;
+  return id === undefined ? undefined : registryLabelOf(id);
 }
 
+/**
+ * The nook user ("cuini") the row belongs to. The eve principal is the
+ * Telegram identity (`telegram:<userId>`); an unregistered caller is logged
+ * by that raw id so it never hides behind the session owner.
+ */
 function principalIdOf(ctx: HookContext): string | undefined {
-  return (
-    ctx.session.auth.current?.principalId ?? sessionOwner.get() ?? undefined
-  );
+  const current = ctx.session.auth.current;
+  if (current) {
+    return nookUserOf(current)?.principalId ?? current.principalId;
+  }
+  return sessionOwner.get() ?? undefined;
 }
 
 /** Stable, ordered coordinate of the event on the session stream. */

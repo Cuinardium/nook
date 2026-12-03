@@ -1,4 +1,5 @@
 import { defineHook } from "eve/hooks";
+import { nookUserOf } from "../lib/caller";
 import { log } from "../lib/log";
 import { sessionOwner } from "../lib/owner";
 
@@ -11,7 +12,7 @@ import { sessionOwner } from "../lib/owner";
 export default defineHook({
   events: {
     async "session.started"(_event, ctx) {
-      const principalId = ctx.session.auth.current?.principalId;
+      const principalId = nookUserOf(ctx.session.auth.current)?.principalId;
       if (!principalId) {
         return;
       }

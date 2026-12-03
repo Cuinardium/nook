@@ -1,7 +1,8 @@
 import { defineState } from "eve/context";
 
 /**
- * Principal that owns the current session's sandbox, captured whenever auth
+ * Registry principal (nook user, e.g. "cuini") that owns the current
+ * session's sandbox, resolved from the eve caller and captured whenever auth
  * is present (session start, sandbox setup). Tools that must know whose
  * credentials to use fall back to this when `ctx.session.auth.current` is
  * absent for the turn. Defense in depth: eve 0.82 keeps session auth across

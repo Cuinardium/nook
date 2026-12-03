@@ -8,7 +8,7 @@ import {
 } from "../lib/ledger-repo.ts";
 import type { LogFields } from "../lib/log.ts";
 import { sessionOwner } from "../lib/owner.ts";
-import { getUserByPrincipal } from "../lib/users.ts";
+import { resolveToolUser } from "../lib/caller.ts";
 
 /**
  * The read side of the network door. Brings remote changes in (fetch +
@@ -50,19 +50,11 @@ export default defineTool({
   toModelOutput: ledgerModelOutput,
   async execute(_input, ctx) {
     // Same principal resolution as push: fail closed before any git work.
-    const principalId =
-      ctx.session.auth.current?.principalId ?? sessionOwner.get();
-
-    if (!principalId) {
-      throw new Error("pull: no se pudo resolver el principal de la sesión");
-    }
-
-    const user = getUserByPrincipal(principalId);
-    if (!user) {
-      throw new Error(
-        `pull: el principal ${principalId} no está en el registro de usuarios`,
-      );
-    }
+    const user = resolveToolUser(
+      "pull",
+      ctx.session.auth.current,
+      sessionOwner.get(),
+    );
 
     const sb = await ctx.getSandbox();
     return await pullOnly(sb, user);
