@@ -1,4 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openNookDb } from "./db.ts";
 
 export type ForgeKind = "gitea" | "github";
 
@@ -22,15 +23,13 @@ export type NookUser = {
  * The database lives on a mounted volume; every lookup reads fresh, so alta
  * and baja take effect immediately without restarting the server.
  */
-const DB_PATH = process.env.NOOK_DB_PATH ?? "./nook.db";
-
 let db: DatabaseSync | undefined;
 
 function openDb(): DatabaseSync {
   if (db) {
     return db;
   }
-  const opened = new DatabaseSync(DB_PATH);
+  const opened = openNookDb();
   opened.exec(`
     CREATE TABLE IF NOT EXISTS users (
       principal_id   TEXT PRIMARY KEY,

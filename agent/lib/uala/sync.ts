@@ -1,15 +1,12 @@
 import crypto from "node:crypto";
-import {
-  UalaNotConnectedError,
-  UalaReauthRequiredError,
-  callUalaTool,
-} from "./uala.ts";
+import { UalaNotConnectedError, UalaReauthRequiredError } from "./errors.ts";
+import { callUalaTool } from "./mcp.ts";
 import {
   getSeenKeys,
   getSyncState,
   initializeSource,
   setSyncPolled,
-} from "./uala-store.ts";
+} from "./movement-store.ts";
 
 export type UalaSource = "checking:ARS" | "checking:USD" | "credit_card";
 

@@ -7,12 +7,9 @@ import {
   detectNewUalaTransactions,
   ualaBatchIdempotencyKey,
   type UalaSource,
-} from "../lib/uala-sync";
-import {
-  hasActiveConnection,
-  recordSeenKeys,
-  setSyncPolled,
-} from "../lib/uala-store";
+} from "../lib/uala/sync";
+import { hasActiveConnection } from "../lib/uala/connection-store";
+import { recordSeenKeys, setSyncPolled } from "../lib/uala/movement-store";
 import { getUsers } from "../lib/users";
 
 const MAX_BATCH = 25;

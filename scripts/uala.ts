@@ -17,14 +17,15 @@ import http from "node:http";
 import readline from "node:readline";
 import { getUserByPrincipal } from "../agent/lib/users.ts";
 import {
-  activeConnectionOrThrow,
   completeUalaAuthorization,
   revokeUalaConnection,
   startUalaAuthorization,
-} from "../agent/lib/uala.ts";
-import { getTokenKey } from "../agent/lib/uala-crypto.ts";
-import { detectNewUalaTransactions } from "../agent/lib/uala-sync.ts";
-import { getConnection, listSyncStates } from "../agent/lib/uala-store.ts";
+} from "../agent/lib/uala/oauth.ts";
+import { activeConnectionOrThrow } from "../agent/lib/uala/tokens.ts";
+import { getTokenKey } from "../agent/lib/uala/crypto.ts";
+import { detectNewUalaTransactions } from "../agent/lib/uala/sync.ts";
+import { getConnection } from "../agent/lib/uala/connection-store.ts";
+import { listSyncStates } from "../agent/lib/uala/movement-store.ts";
 
 function usage(): never {
   console.log(
