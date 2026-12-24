@@ -4,9 +4,10 @@ import type { UalaMovement, UalaSource } from "./contracts.ts";
 import { UalaError } from "./errors.ts";
 
 /**
- * How Ualá's tool responses are read. UNVERIFIED: no real response has been
- * captured yet; names come from the first version of this integration. With a
- * real sample, the four constants below are the only thing to adjust.
+ * How Ualá's tool responses are read. Confirmed on the real server: the
+ * `transactions` envelope, newest first, and the states PROCESSED, CREATED and
+ * CANCELED. UNVERIFIED: the field names of a row, as the account had no
+ * movements yet. With a real row, the constants below are all to adjust.
  *
  * Issues and errors go to logs and nook.db, so they name fields and types but
  * never values. The one exception is the name of an unknown state.
@@ -56,7 +57,7 @@ const FIELD_ALIASES = {
   detail: ["detalle", "detail", "description", "descripcion", "descripción"],
 } as const;
 
-/** Only these states are delivered. PROCESSED is the only one seen so far. */
+/** Only these states are delivered. PROCESSED is the one Ualá documents. */
 const FINAL_STATES: ReadonlySet<string> = new Set([
   "PROCESSED",
   "PROCESADO",
