@@ -6,11 +6,12 @@ Nook is a personal bookkeeping assistant on Telegram, built with the [eve](https
 
 - **Channel**: Telegram (`agent/channels/telegram.ts`). Confirmations use inline Approve/Reject buttons via eve's human-in-the-loop rendering.
 - **Model**: OpenCode Go models through an OpenAI-compatible endpoint (`agent/agent.ts`).
-- **Sandbox**: each turn runs in a Docker sandbox with the user's ledger repo cloned at `/workspace/ledger` and `hledger` available.
-- **Approval flow**: the assistant drafts the full transaction in chat first and commits locally with git; `push` (`agent/tools/push.ts`) is gated by `approval: { request: always(), prompt }` and rebases + pushes via the user's forge token. `pull` (`agent/tools/pull.ts`) fetches + rebases without pushing. Both verify `origin` still points at the user's repo before touching the network.
+- **Sandbox**: each turn runs in a Docker sandbox with the user's ledger repo at `/workspace/ledger` and `hledger` available. It has no network and never holds the forge token.
+- **Approval flow**: the assistant drafts the full transaction in chat first and commits locally with git. `push` (`agent/tools/push.ts`) always asks when there is something to push: the card lists the commits, the number of transactions and the files, and the approval is valid only for that exact commit. `pull` (`agent/tools/pull.ts`) rebases on the remote without pushing.
+- **Network git**: fetch and push run in the app container (`agent/lib/forge.ts`), which must be able to reach the forge over HTTPS; commits cross to and from the sandbox as git bundles. The remote URL comes from the user registry, never from the sandbox. Redirects are not followed, so register the repo's final URL.
 - **Prices**: `update_prices` (`agent/tools/update_prices.ts`) refreshes commodity prices before valuing positions in ARS.
 - **Attachments**: Telegram photos, screenshots and PDFs up to 10 MB are accepted and read natively by the model (verified against OpenCode Go for JPEG and PDF, including scanned ones). They cover receipts and multi-row extracts such as homebanking movements or broker (ALyC) operations; each movement becomes its own hledger entry.
-- **Ualá (MCP)**: conexión MCP de solo lectura por usuario (`agent/connections/uala.ts`) con alta manual por CLI (`scripts/uala.ts`), tokens cifrados en `nook.db` y refresco automático. Un schedule cada 15 minutos (`agent/schedules/uala-sync.ts`) detecta movimientos nuevos de caja de ahorro ARS/USD y tarjeta, y le pide al agente que proponga los asientos sin commitear.
+- **Ualá (MCP)**: conexión de solo lectura por usuario (`agent/connections/uala.ts`), con alta por CLI y un cron cada 15 minutos que propone los asientos de los movimientos nuevos sin commitear. Ver [Ualá](#ualá-mcp).
 - **Hooks**: `agent/hooks/audit.ts` writes the activity trail to stdout; `agent/hooks/owner.ts` captures the session owner.
 - **Skill**: `agent/skills/hledger-entry` holds the journal-writing conventions.
 - **Users**: allowlisted principals map Telegram IDs to ledger repos (`NOOK_USERS`), managed with `node scripts/users.ts list|add|remove`.
@@ -19,54 +20,73 @@ Nook is a personal bookkeeping assistant on Telegram, built with the [eve](https
 ## Ualá (MCP)
 
 La integración con Ualá es de **solo lectura** y se autoriza una vez por usuario,
-fuera de Telegram. Requiere `NOOK_TOKEN_KEY` (32 bytes en base64, base64url o
-hex) para cifrar los tokens en `nook.db`:
+fuera de Telegram. Solo expone saldo, movimientos de caja de ahorro y movimientos
+de tarjeta de crédito, con los permisos `accounts:read` y `cards:read`.
+
+Requiere `NOOK_TOKEN_KEY` (32 bytes en base64, base64url o hex) para cifrar las
+credenciales en `nook.db`. Guardá una copia fuera del host: si se pierde o
+cambia, cada usuario tiene que conectar Ualá de nuevo.
 
 ```sh
 openssl rand -base64 32   # valor para NOOK_TOKEN_KEY en el .env del host
 ```
 
-Alta para un usuario ya registrado en nook (usar el mismo `NOOK_DB_PATH` del
-servidor):
+### Comandos
+
+Corren contra la base del servidor, con la misma `NOOK_TOKEN_KEY` del bot. Con el
+contenedor en marcha, desde `~/nook`:
 
 ```sh
-NOOK_DB_PATH=/data/nook.db NOOK_TOKEN_KEY=... \
-  node scripts/uala.ts authorize --principal cuini --manual
+docker compose exec nook node scripts/uala.ts authorize --principal cuini --manual
+docker compose exec nook node scripts/uala.ts status --principal cuini
+docker compose exec nook node scripts/uala.ts poll --principal cuini
+docker compose exec nook node scripts/uala.ts revoke --principal cuini
 ```
 
-`--manual` imprime la URL de Ualá: abrila en cualquier navegador, iniciá sesión
-con email/contraseña/OTP (esos datos van solo en la página de Ualá), aprobá la
-conexión desde la app si lo pide, y cuando el navegador redirija a
-`http://127.0.0.1:.../callback` (aunque no cargue) pegá la URL completa de la
-barra de direcciones en la terminal. Sin `--manual` el CLI levanta un callback
-local en `--port` (8787 por defecto), útil si el navegador corre en la misma
-máquina o si se publica el puerto con `tailscale serve`.
+- `authorize --manual` imprime la URL de Ualá. Abrila en cualquier navegador,
+  iniciá sesión (la contraseña y el OTP van solo en la página de Ualá) y aprobá.
+  El navegador termina en `http://127.0.0.1:.../callback`, que no carga: pegá
+  esa URL completa en la terminal. Sin `--manual` el CLI espera el callback en
+  `--port` (8787), útil si el navegador corre en la misma máquina.
+- `status` muestra la conexión, el vencimiento y la última consulta por cuenta.
+- `poll` muestra lo que detectaría el cron y no cambia nada. Con
+  `--init-baseline` marca el historial actual como ya visto.
+- `revoke` revoca el acceso y borra las credenciales locales. Si Ualá no
+  responde, avisa: en ese caso terminá de desvincular nook desde la app.
+- `scripts/users.ts remove` también revoca Ualá, así que necesita red y
+  `NOOK_TOKEN_KEY`.
 
-Comandos útiles:
+Si la conexión vence o se revoca desde la app, nook avisa una vez por Telegram y
+hay que correr `authorize` de nuevo.
 
-```sh
-node scripts/uala.ts status --principal cuini   # estado, vencimiento y sync
-node scripts/uala.ts poll --principal cuini     # detecta nuevos sin marcarlos vistos
-node scripts/uala.ts revoke --principal cuini   # revoca y borra los tokens locales
-```
+### Cron
 
-Si el refresh falla o la conexión se revoca desde la app, la conexión queda
-marcada para reconectar y la próxima consulta pide correr `authorize` de nuevo.
-El schedule `agent/schedules/uala-sync.ts` corre cada 15 minutos con `eve start`:
-el primer poll de cada fuente guarda una línea base sin notificar; los
-movimientos nuevos (caja de ahorro ARS/USD y tarjeta de crédito) se mandan al
-chat privado del dueño para que nook escriba las entradas en el journal **sin
-commitear**. En cada transacción originada en Ualá se agrega el tag
-`; uala-id: <id>` para evitar duplicados.
+`agent/schedules/uala-sync.ts` corre cada 15 minutos con `eve start`. La primera
+consulta de cada cuenta guarda una línea base sin avisar; después, los
+movimientos nuevos van al chat privado del dueño para que nook escriba los
+asientos **sin commitear**, cada uno con el tag `; uala-id: <id>`.
 
-También se puede disparar el schedule en desarrollo:
+- **No interrumpe.** Si hay un turno en curso o una aprobación abierta, espera a
+  la próxima corrida (`uala.sync.deferred` en los logs).
+- **No pierde movimientos.** Cada uno queda pendiente en `nook.db` hasta que su
+  `uala-id` está en el remoto del ledger o el usuario lo descarta
+  (`uala_discard`, con aprobación). Si un deploy borra la sesión o el turno
+  falla, se reenvía después de revisar el remoto.
+- **Avisa cuando se traba**, una sola vez: tras 5 turnos fallidos deja de
+  insistir con esos movimientos, y también avisa si hay que reconectar o si una
+  cuenta lleva más de 24 horas sin poder leerse.
+- Los datos de movimientos cerrados se borran a los 90 días.
+
+En desarrollo se puede disparar a mano:
 
 ```sh
 curl -X POST http://localhost:2000/eve/v1/dev/schedules/uala-sync
 ```
 
-Los estados y tokens viven en `nook.db`, por lo que sobreviven a los deploys
-que borran sesiones; no se guardan en el sandbox ni se loguean.
+El formato de la caja de ahorro en pesos está verificado con movimientos reales.
+El de la cuenta en dólares y el de la tarjeta de crédito no: si difiere, el cron
+lo registra como problema en los logs y no guarda el movimiento. Los nombres de
+campos se ajustan en `agent/lib/uala/movement-schema.ts`.
 
 ## Logs
 
@@ -88,6 +108,7 @@ no longer a framework event id, which session-events v27 does not have.
 | `context.settled` | compaction outcome |
 | `turn.completed` / `turn.failed` / `turn.cancelled` | turn duration and failure, keyed on the turn's `outcome` |
 | `ledger.push` / `ledger.pull` / `ledger.prices` | domain outcome of the three network/pricing tools |
+| `uala.sync.*` | what the Ualá cron did for each user: `notified`, `deferred`, `failed` |
 | `session.failed` / `session.completed` | terminal session outcome |
 
 Tool arguments are truncated and secret-looking values are redacted. Tool
@@ -211,7 +232,9 @@ Wiping every session clears whatever a session got stuck on: a pending
 approval whose buttons no longer settle it, a session tied to an older
 deployment's identity or eve version, a sandbox whose clone diverged. The next
 Telegram message starts a fresh session with a clean clone and a clean context.
-The user registry lives on its own volume (`/data/nook.db`) and is untouched.
+`/data/nook.db` (user registry, Ualá credentials and movements) lives on its own
+volume and is untouched. Ualá movements that were not on the ledger's remote yet
+are sent again after the wipe.
 
 ### Upgrading eve
 
@@ -221,7 +244,7 @@ safe. Push every ledger first.
 `eve build` leaves the template in the daemon, so `eve start` finds it with no
 artifact transport, and later builds reuse it unless the sandbox definition, the
 skill files, or the generated Dockerfile change. The container needs the host
-socket and two persistent volumes:
+socket and three persistent volumes:
 
 ```yaml
 services:
@@ -229,17 +252,22 @@ services:
     image: nook:latest
     restart: unless-stopped
     env_file: .env
+    environment:
+      NOOK_DB_PATH: /data/nook.db
     volumes:
       - nook_state:/app/.eve
       # Sessions live here. A mount at /app/.eve alone leaves them on an
       # anonymous volume that `docker compose down -v` deletes silently.
       - nook_workflows:/app/.eve/.workflow-data
+      # User registry, Ualá credentials and movements. Never wiped.
+      - nook_data:/data
       - /var/run/docker.sock:/var/run/docker.sock
 
 volumes:
   nook_state:
   nook_workflows:
     name: nook_workflows
+  nook_data:
 ```
 
 Or without compose:
@@ -249,11 +277,13 @@ docker run -d --name nook -p 3000:3000 \
   --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock \
   --mount type=volume,source=nook_state,target=/app/.eve \
   --mount type=volume,source=nook_workflows,target=/app/.eve/.workflow-data \
+  --mount type=volume,source=nook_data,target=/data \
+  -e NOOK_DB_PATH=/data/nook.db \
   --env-file .env nook
 ```
 
-Both mounts matter: `/app/.eve/.workflow-data` holds the sessions and
-`/app/.eve` holds the sandbox cache. Restarts keep them; a deploy wipes the
+All three matter: `/data` holds the user registry and the Ualá data,
+`/app/.eve/.workflow-data` the sessions, and `/app/.eve` the sandbox cache. Restarts keep them; a deploy wipes the
 sessions on purpose (step 3), and an **eve upgrade could not keep them anyway**. A run belongs to the eve version that created it, so
 the next message retires the old session and starts a fresh one, and that
 conversation's history is gone. Since eve 0.83 the retirement is automatic, and a
