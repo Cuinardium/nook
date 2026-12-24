@@ -25,7 +25,21 @@ export type UalaSyncState = {
    * delivered. Null for sources initialized before this was tracked.
    */
   historyFloor: number | null;
+  /** First failed poll since the last good one. */
+  failingSince: string | null;
 };
+
+/** Failed turns after which a movement is no longer sent. */
+export const MAX_FAILURES = 5;
+const FIRST_RETRY_MS = 30 * 60 * 1000;
+
+/**
+ * 30 min, 2 h, 8 h, 32 h: rides out an outage of the model of over a day, and
+ * a batch that always breaks its turn costs only a handful of them.
+ */
+function retryDelayMs(failures: number): number {
+  return FIRST_RETRY_MS * 4 ** (failures - 1);
+}
 
 let db: DatabaseSync | undefined;
 
@@ -35,6 +49,19 @@ function tableExists(database: DatabaseSync, name: string): boolean {
       .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
       .get(name) !== undefined
   );
+}
+
+/** Adds a column that databases created by an earlier version lack. */
+function addColumn(
+  database: DatabaseSync,
+  table: string,
+  name: string,
+  type: string,
+): void {
+  const columns = database.prepare(`PRAGMA table_info(${table})`).all();
+  if (!columns.some((column) => column.name === name)) {
+    database.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+  }
 }
 
 /**
@@ -68,13 +95,24 @@ function migrate(database: DatabaseSync): void {
       history_floor   INTEGER,
       PRIMARY KEY (principal_id, source)
     );
-  `);
-  const columns = database.prepare("PRAGMA table_info(uala_sync_state)").all();
-  if (!columns.some((column) => column.name === "history_floor")) {
-    database.exec(
-      "ALTER TABLE uala_sync_state ADD COLUMN history_floor INTEGER",
+    CREATE TABLE IF NOT EXISTS uala_failed_deliveries (
+      principal_id TEXT NOT NULL,
+      delivery_id  TEXT NOT NULL,
+      PRIMARY KEY (principal_id, delivery_id)
     );
-  }
+  `);
+  addColumn(database, "uala_sync_state", "history_floor", "INTEGER");
+  addColumn(database, "uala_sync_state", "failing_since", "TEXT");
+  addColumn(database, "uala_sync_state", "failure_notified_at", "TEXT");
+  addColumn(database, "uala_movements", "delivery_id", "TEXT");
+  addColumn(
+    database,
+    "uala_movements",
+    "failures",
+    "INTEGER NOT NULL DEFAULT 0",
+  );
+  addColumn(database, "uala_movements", "retry_at", "TEXT");
+  addColumn(database, "uala_movements", "give_up_notified_at", "TEXT");
   // The old table is kept so a rollback does not announce the whole history
   // again. Importing on every start is harmless, and picks up what an older
   // version saw in the meantime.
@@ -113,6 +151,8 @@ function toSyncState(row: Record<string, unknown>): UalaSyncState {
     lastError: typeof row.last_error === "string" ? row.last_error : null,
     historyFloor:
       typeof row.history_floor === "number" ? row.history_floor : null,
+    failingSince:
+      typeof row.failing_since === "string" ? row.failing_since : null,
   };
 }
 
@@ -143,15 +183,47 @@ export function listSyncStates(principalId: string): UalaSyncState[] {
 export function setSyncPolled(
   principalId: string,
   source: string,
-  error: string | null,
+  error: string,
 ): void {
+  const now = nowIso();
   openDb()
     .prepare(
       `UPDATE uala_sync_state
-       SET last_polled_at = ?, last_error = ?
+       SET last_polled_at = ?, last_error = ?,
+           failing_since = COALESCE(failing_since, ?)
        WHERE principal_id = ? AND source = ?`,
     )
-    .run(nowIso(), error, principalId, source);
+    .run(now, error, now, principalId, source);
+}
+
+/** Sources failing since before `before` (ISO time) that nobody was told of. */
+export function listFailingSources(
+  principalId: string,
+  before: string,
+): UalaSource[] {
+  return openDb()
+    .prepare(
+      `SELECT source FROM uala_sync_state
+       WHERE principal_id = ? AND failing_since < ?
+         AND failure_notified_at IS NULL
+       ORDER BY source`,
+    )
+    .all(principalId, before)
+    .map((row) => row.source as UalaSource);
+}
+
+/** Silences the sources until their next good poll. */
+export function markFailureNotified(
+  principalId: string,
+  sources: readonly UalaSource[],
+): void {
+  const update = openDb().prepare(
+    `UPDATE uala_sync_state SET failure_notified_at = ?
+     WHERE principal_id = ? AND source = ? AND failing_since IS NOT NULL`,
+  );
+  for (const source of sources) {
+    update.run(nowIso(), principalId, source);
+  }
 }
 
 /** Every key ever stored for a source, whatever its status. */
@@ -252,6 +324,8 @@ export function recordPoll<T extends UalaMovement>(
          ON CONFLICT (principal_id, source) DO UPDATE SET
            last_polled_at = excluded.last_polled_at,
            last_error = excluded.last_error,
+           failing_since = NULL,
+           failure_notified_at = NULL,
            history_floor = COALESCE(excluded.history_floor, history_floor)`,
       )
       .run(
@@ -280,6 +354,8 @@ function toStoredMovement(row: Record<string, unknown>): StoredMovement {
     sentAt: typeof row.sent_at === "string" ? row.sent_at : null,
     sessionId: typeof row.session_id === "string" ? row.session_id : null,
     attempts: Number(row.attempts),
+    failures: Number(row.failures),
+    retryAt: typeof row.retry_at === "string" ? row.retry_at : null,
   };
 }
 
@@ -297,23 +373,25 @@ export function listUnsettled(principalId: string): StoredMovement[] {
 }
 
 /**
- * Movements to send now, oldest first: the detected ones, plus those sent to a
- * session other than `currentSessionId` or before `resendBefore` (ISO time).
- * With neither option, nothing is sent twice.
+ * Movements to send now, oldest first: the ones never sent and, given a
+ * `currentSessionId`, the sent ones that session does not hold. Those lost
+ * their uncommitted entries with an older session, or their turn failed. Null
+ * means that no session is alive; without the option nothing is sent twice.
  */
 export function listDeliverable(
   principalId: string,
-  options: { limit: number; resendBefore?: string; currentSessionId?: string },
+  options: { limit: number; currentSessionId?: string | null; now?: Date },
 ): StoredMovement[] {
-  const { limit, resendBefore, currentSessionId } = options;
+  const { limit, currentSessionId, now = new Date() } = options;
+  const nowText = now.toISOString();
   return listUnsettled(principalId)
     .filter(
-      ({ status, sessionId, sentAt }) =>
+      ({ status, sessionId, failures, retryAt }) =>
         status === "detected" ||
-        (currentSessionId !== undefined && sessionId !== currentSessionId) ||
-        (resendBefore !== undefined &&
-          sentAt !== null &&
-          sentAt < resendBefore),
+        (currentSessionId !== undefined &&
+          (sessionId === null || sessionId !== currentSessionId) &&
+          failures < MAX_FAILURES &&
+          (retryAt === null || retryAt <= nowText)),
     )
     .slice(0, Math.max(limit, 0));
 }
@@ -323,19 +401,100 @@ export function markSent(
   principalId: string,
   movements: readonly Pick<UalaMovement, "ualaId">[],
   sessionId: string,
+  deliveryId: string | null = null,
 ): void {
   const now = nowIso();
   withTransaction(openDb(), (database) => {
     const update = database.prepare(
       `UPDATE uala_movements
-       SET status = 'sent', sent_at = ?, session_id = ?, attempts = attempts + 1
+       SET status = 'sent', sent_at = ?, session_id = ?, delivery_id = ?,
+           retry_at = NULL, attempts = attempts + 1
        WHERE principal_id = ? AND uala_id = ?
          AND status IN ('detected', 'sent')`,
     );
     for (const { ualaId } of movements) {
-      update.run(now, sessionId, principalId, ualaId);
+      update.run(now, sessionId, deliveryId, principalId, ualaId);
     }
   });
+}
+
+/**
+ * Notes deliveries whose turn failed. Kept apart from the movements because a
+ * turn can fail before `markSent` has stored the delivery it consumed.
+ */
+export function recordFailedDeliveries(
+  principalId: string,
+  deliveryIds: readonly string[],
+): void {
+  const insert = openDb().prepare(
+    `INSERT INTO uala_failed_deliveries (principal_id, delivery_id)
+     VALUES (?, ?) ON CONFLICT DO NOTHING`,
+  );
+  for (const deliveryId of deliveryIds) {
+    insert.run(principalId, deliveryId);
+  }
+}
+
+/** Schedules the retry of the movements in failed deliveries. */
+export function applyFailedDeliveries(principalId: string, now: Date): void {
+  withTransaction(openDb(), (database) => {
+    const failed = database
+      .prepare(
+        `SELECT m.uala_id, m.failures
+         FROM uala_movements m JOIN uala_failed_deliveries f
+           ON f.principal_id = m.principal_id AND f.delivery_id = m.delivery_id
+         WHERE m.principal_id = ? AND m.status = 'sent'`,
+      )
+      .all(principalId);
+    const update = database.prepare(
+      `UPDATE uala_movements
+       SET session_id = NULL, delivery_id = NULL, failures = ?, retry_at = ?
+       WHERE principal_id = ? AND uala_id = ?`,
+    );
+    for (const row of failed) {
+      const failures = Number(row.failures) + 1;
+      const retryAt = new Date(now.getTime() + retryDelayMs(failures));
+      update.run(
+        failures,
+        retryAt.toISOString(),
+        principalId,
+        String(row.uala_id),
+      );
+    }
+    database
+      .prepare("DELETE FROM uala_failed_deliveries WHERE principal_id = ?")
+      .run(principalId);
+  });
+}
+
+/** Movements that ran out of attempts and nobody was told of. */
+export function listGivenUp(principalId: string): StoredMovement[] {
+  const unnotified = new Set(
+    openDb()
+      .prepare(
+        `SELECT uala_id FROM uala_movements
+         WHERE principal_id = ? AND failures >= ?
+           AND give_up_notified_at IS NULL`,
+      )
+      .all(principalId, MAX_FAILURES)
+      .map((row) => String(row.uala_id)),
+  );
+  return listUnsettled(principalId).filter(({ ualaId }) =>
+    unnotified.has(ualaId),
+  );
+}
+
+export function markGiveUpNotified(
+  principalId: string,
+  movements: readonly Pick<UalaMovement, "ualaId">[],
+): void {
+  const update = openDb().prepare(
+    `UPDATE uala_movements SET give_up_notified_at = ?
+     WHERE principal_id = ? AND uala_id = ?`,
+  );
+  for (const { ualaId } of movements) {
+    update.run(nowIso(), principalId, ualaId);
+  }
 }
 
 function settle(
@@ -397,7 +556,10 @@ export function deleteMovementData(principalId: string): void {
     for (const table of [
       "uala_movements",
       "uala_sync_state",
+      "uala_failed_deliveries",
       "uala_seen_transactions",
+      // Session state (session-state.ts) names the user too.
+      "nook_sessions",
     ]) {
       if (tableExists(database, table)) {
         database

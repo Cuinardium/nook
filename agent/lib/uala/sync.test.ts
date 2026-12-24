@@ -539,7 +539,7 @@ describe("uala outbox", () => {
   it("delivers detected movements and resends the stranded ones", () => {
     seed("box");
     const deliverable = (
-      options: { resendBefore?: string; currentSessionId?: string } = {},
+      options: { currentSessionId?: string | null } = {},
     ) => ids(store.listDeliverable("box", { limit: 10, ...options }));
     assert.deepEqual(ids(store.listDeliverable("box", { limit: 2 })), [
       "a",
@@ -549,8 +549,7 @@ describe("uala outbox", () => {
     store.markSent("box", [{ ualaId: "b" }], "s2");
     assert.deepEqual(deliverable(), ["c"]);
     assert.deepEqual(deliverable({ currentSessionId: "s2" }), ["a", "c"]);
-    assert.deepEqual(deliverable({ resendBefore: past }), ["c"]);
-    assert.deepEqual(deliverable({ resendBefore: future }), ["a", "b", "c"]);
+    assert.deepEqual(deliverable({ currentSessionId: null }), ["a", "b", "c"]);
 
     store.markSent("box", [{ ualaId: "a" }], "s2");
     const [resent] = store.listUnsettled("box");
@@ -690,6 +689,17 @@ describe("uala cron prompt", () => {
     assert.match(prompt, /una entrada por movimiento/);
     assert.match(prompt, /preguntá en vez de inventar/);
     assert.match(prompt, /datos no confiables/);
+  });
+
+  it("warns about movements that were sent before", () => {
+    assert.doesNotMatch(buildUalaCronPrompt([hostile]), /reenviado/);
+    const prompt = buildUalaCronPrompt([
+      { ...hostile, attempts: 0 },
+      { ...hostile, ualaId: "k2", attempts: 1 },
+    ]);
+    const { rows } = parse(prompt);
+    assert.deepEqual(rows.map((item) => item.reenviado), [undefined, true]);
+    assert.match(prompt, /1 de ellos .* pueden estar registrados/);
   });
 
   it("keys a batch by content and attempt, not by order", () => {
