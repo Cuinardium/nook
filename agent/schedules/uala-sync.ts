@@ -6,10 +6,9 @@ import {
   buildUalaCronPrompt,
   detectNewUalaTransactions,
   ualaBatchIdempotencyKey,
-  type UalaSource,
 } from "../lib/uala/sync";
 import { hasActiveConnection } from "../lib/uala/connection-store";
-import { recordSeenKeys, setSyncPolled } from "../lib/uala/movement-store";
+import { listDeliverable, markSent } from "../lib/uala/movement-store";
 import { getUsers } from "../lib/users";
 
 const MAX_BATCH = 25;
@@ -23,7 +22,8 @@ let running = false;
  * first poll of each source it records a baseline without notifying. When new
  * transactions appear, it starts a Telegram turn for that user with the
  * movements as source material; the agent writes uncommitted journal entries
- * and replies in the chat. Only a successful send marks the keys as seen.
+ * and replies in the chat. Movements wait in the outbox until eve accepts the
+ * message.
  */
 export default defineSchedule({
   cron: CRON,
@@ -50,43 +50,33 @@ export default defineSchedule({
                 msg: source.error.slice(0, 300),
               });
             }
+            if (source.issues.length > 0 || source.possibleGap) {
+              log.warn({
+                event: "uala.sync.source_issues",
+                principalId: user.principalId,
+                source: source.source,
+                possibleGap: source.possibleGap ?? false,
+                msg: source.issues.join("; ").slice(0, 300),
+              });
+            }
           }
-          if (result.newTransactions.length === 0) {
+          const batch = listDeliverable(user.principalId, {
+            limit: MAX_BATCH,
+          });
+          if (batch.length === 0) {
             continue;
           }
-          const batch = result.newTransactions.slice(0, MAX_BATCH);
-          const auth = telegramAuthForUser(user.telegramUserId);
-          const idempotencyKey = ualaBatchIdempotencyKey(
-            user.principalId,
-            batch,
-          );
-          try {
-            await to(telegram, { chatId: user.telegramUserId }).send(
-              buildUalaCronPrompt(batch),
-              { auth, idempotencyKey },
-            );
-          } catch (sendErr) {
-            const message =
-              sendErr instanceof Error ? sendErr.message : String(sendErr);
-            for (const source of new Set(batch.map((tx) => tx.source))) {
-              setSyncPolled(user.principalId, source, message.slice(0, 500));
-            }
-            throw sendErr;
-          }
-          const bySource = new Map<UalaSource, string[]>();
-          for (const tx of batch) {
-            const keys = bySource.get(tx.source) ?? [];
-            keys.push(tx.key);
-            bySource.set(tx.source, keys);
-          }
-          for (const [source, keys] of bySource) {
-            recordSeenKeys(user.principalId, source, keys);
-          }
+          const delivery = await to(telegram, {
+            chatId: user.telegramUserId,
+          }).send(buildUalaCronPrompt(batch), {
+            auth: telegramAuthForUser(user.telegramUserId),
+            idempotencyKey: ualaBatchIdempotencyKey(user.principalId, batch),
+          });
+          markSent(user.principalId, batch, delivery.sessionId);
           log.info({
             event: "uala.sync.notified",
             principalId: user.principalId,
             count: batch.length,
-            deferred: result.newTransactions.length - batch.length,
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
