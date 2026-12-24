@@ -14,6 +14,15 @@ import { UalaError, UalaToolError } from "./errors.ts";
 import { createUalaFetch, describeFailure, type FetchImpl } from "./http.ts";
 import { getValidAccessToken, rejectAccessToken } from "./tokens.ts";
 
+/**
+ * How each tool says the user has no such account. Every tool matches only its
+ * own message, so any other failure is still an error.
+ */
+const MISSING_ACCOUNT: Readonly<Record<string, RegExp>> = {
+  get_recent_transactions: /no ten[ée]s caja de ahorro en dólares/iu,
+  get_credit_card_transactions: /HTTP 404\b.*no encontró el recurso/isu,
+};
+
 type SessionOptions = { fetchImpl?: FetchImpl; timeoutMs?: number };
 
 /**
@@ -127,10 +136,10 @@ function readToolResult(toolName: string, result: CallToolResult): unknown {
     .join("");
   if (result.isError) {
     const status = /\bHTTP (\d{3})\b/iu.exec(text)?.[1];
-    const notFound = /no encontró el recurso/iu.test(text);
     throw new UalaToolError(
       toolName,
-      status ? Number(status) : notFound ? 404 : null,
+      status ? Number(status) : null,
+      MISSING_ACCOUNT[toolName]?.test(text.normalize("NFC")) ?? false,
     );
   }
   if (result.structuredContent !== undefined) {

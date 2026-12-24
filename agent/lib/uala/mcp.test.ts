@@ -214,6 +214,34 @@ describe("uala mcp session", () => {
     );
   });
 
+  it("recognizes each tool's own message for a missing account", async () => {
+    const CARD =
+      "La operación falló (HTTP 404): El servicio de movimientos de tarjeta de crédito no encontró el recurso.";
+    const USD = "No tenés caja de ahorro en dólares";
+    await withUalaSession(
+      "ana",
+      async (callTool) => {
+        for (const [toolName, text, expected] of [
+          ["get_credit_card_transactions", CARD, true],
+          ["get_recent_transactions", USD, true],
+          ["get_recent_transactions", CARD, false],
+          ["get_credit_card_transactions", USD, false],
+          ["get_credit_card_transactions", "HTTP 404", false],
+          ["get_credit_card_transactions", "HTTP 500: no encontró el recurso", false],
+        ] as const) {
+          onCall = answer({ isError: true, content: [{ type: "text", text }] });
+          await assert.rejects(
+            callTool(toolName),
+            (err: unknown) =>
+              err instanceof UalaToolError && err.missingAccount === expected,
+            `${toolName}: ${text}`,
+          );
+        }
+      },
+      { fetchImpl },
+    );
+  });
+
   it("rejects text that is not JSON", async () => {
     onCall = answer({ content: [{ type: "text", text: "SECRET" }] });
     await assert.rejects(

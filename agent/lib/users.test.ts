@@ -36,7 +36,6 @@ function connectBank(principalId: string): void {
     redirectUri: "http://127.0.0.1/callback",
     accessToken: "access",
     refreshToken: "refresh",
-    tokenType: "Bearer",
     scope: "read",
     expiresAt: Date.now() + 60_000,
   });

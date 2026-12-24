@@ -38,16 +38,24 @@ export class UalaRequestError extends UalaError {
 
 /**
  * The tool ran and answered `isError`. `status` is the upstream status Ualá
- * reports inside the text: 404 is how it says the user has no credit card.
+ * reports inside the text. The text itself stays out of the error, so the one
+ * thing callers need from it is read here: `missingAccount` means the user
+ * simply does not have that account.
  */
 export class UalaToolError extends UalaError {
   readonly status: number | null;
+  readonly missingAccount: boolean;
 
-  constructor(toolName: string, status: number | null) {
+  constructor(
+    toolName: string,
+    status: number | null,
+    missingAccount = false,
+  ) {
     super(
       `La consulta ${toolName} de Ualá falló${status ? ` (HTTP ${status})` : ""}.`,
     );
     this.name = "UalaToolError";
     this.status = status;
+    this.missingAccount = missingAccount;
   }
 }

@@ -58,6 +58,7 @@ const {
   detectNewUalaTransactions,
   ualaBatchIdempotencyKey,
 } = await import("./sync.ts");
+const { UalaToolError } = await import("./errors.ts");
 const store = await import("./movement-store.ts");
 const { UalaNotConnectedError, UalaReauthRequiredError } = await import(
   "./errors.ts"
@@ -171,7 +172,6 @@ describe("uala detection", () => {
       callTool,
     });
     assert.equal(newTransactions[0]?.ualaId, "card-c1");
-    assert.equal(newTransactions[0]?.id, "card-c1");
     assert.equal(newTransactions[0]?.currency, "USD");
     assert.equal(newTransactions[0]?.amount, "80.50");
   });
@@ -454,11 +454,9 @@ describe("uala windows", () => {
 });
 
 describe("uala missing accounts", () => {
-  const CARD =
-    "Ualá MCP: La operación falló (HTTP 404): El servicio de movimientos de tarjeta de crédito no encontró el recurso.";
-  const USD = "Ualá MCP: no tenés caja de ahorro en dólares";
+  const missing = (toolName: string) => new UalaToolError(toolName, 404, true);
 
-  it("treats each account's own message as an empty source", async () => {
+  it("treats an account the user does not have as an empty source", async () => {
     let open = false;
     const callTool: UalaToolCaller = async (toolName, args) => {
       if (toolName === "get_credit_card_transactions") {
@@ -468,10 +466,10 @@ describe("uala missing accounts", () => {
             row("ancient", { fecha: "2020-01-01" }),
           ];
         }
-        throw new Error(CARD);
+        throw missing(toolName);
       }
       if (args?.currency === "USD") {
-        throw new Error(USD);
+        throw missing(toolName);
       }
       return [];
     };
@@ -489,29 +487,25 @@ describe("uala missing accounts", () => {
   });
 
   it("keeps other failures as errors", async () => {
-    for (const message of [
-      "Ualá MCP get_recent_transactions respondió 404: not found",
-      "HTTP 404",
-      "HTTP 500: no encontró el recurso",
-    ]) {
-      const { sources } = await detectNewUalaTransactions("fails", {
-        callTool: async () => {
-          throw new Error(message);
-        },
-      });
-      assert.ok(
-        sources.every((source) => source.error === message),
-        message,
-      );
-    }
-    // Each message only excuses its own source.
-    const { sources } = await detectNewUalaTransactions("swapped", {
+    const { sources } = await detectNewUalaTransactions("fails", {
       callTool: async (toolName) => {
-        throw new Error(toolName === "get_recent_transactions" ? CARD : USD);
+        throw new UalaToolError(toolName, 404);
       },
     });
     assert.ok(sources.every((source) => source.error !== undefined));
-    assert.deepEqual(store.listSyncStates("swapped"), []);
+    assert.deepEqual(store.listSyncStates("fails"), []);
+  });
+
+  it("never excuses the ARS account", async () => {
+    const { sources } = await detectNewUalaTransactions("no-ars", {
+      callTool: async (toolName) => {
+        throw missing(toolName);
+      },
+    });
+    assert.deepEqual(
+      sources.map((source) => source.error !== undefined),
+      [true, false, false],
+    );
   });
 });
 

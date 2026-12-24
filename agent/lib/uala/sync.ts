@@ -4,8 +4,12 @@ import type {
   UalaSource,
   UalaToolCaller,
 } from "./contracts.ts";
-import { UalaNotConnectedError, UalaReauthRequiredError } from "./errors.ts";
-import { callUalaTool } from "./mcp.ts";
+import {
+  UalaNotConnectedError,
+  UalaReauthRequiredError,
+  UalaToolError,
+} from "./errors.ts";
+import { withUalaSession } from "./mcp.ts";
 import {
   compareByDate,
   movementTime,
@@ -28,18 +32,13 @@ export const UALA_SOURCES: readonly UalaSource[] = [
   "credit_card",
 ];
 
-export type UalaDetectedTransaction = UalaMovement & {
-  /** @deprecated Same as `ualaId`. */
-  id: string;
-};
-
 export type UalaSourcePoll = {
   source: UalaSource;
   /** Whether the source already had a baseline before this poll. */
   initialized: boolean;
   /** Final movements in the response, known or not. */
   fetched: number;
-  newTransactions: UalaDetectedTransaction[];
+  newTransactions: UalaMovement[];
   /** Rows Ualá sent that were not delivered and need an operator's look. */
   issues: string[];
   /** Movements may have been missed between this poll and the previous one. */
@@ -51,7 +50,7 @@ export type UalaSourcePoll = {
 export type UalaPollResult = {
   principalId: string;
   sources: UalaSourcePoll[];
-  newTransactions: UalaDetectedTransaction[];
+  newTransactions: UalaMovement[];
 };
 
 const DEFAULT_LIMIT = 100;
@@ -59,15 +58,6 @@ const MAX_LIMIT = 1000;
 
 /** How far back a movement may be dated when it is first listed. */
 const LATE_POSTING_MS = 48 * 60 * 60 * 1000;
-
-/**
- * Ualá answers with an error when the user has no such account. Each source
- * matches only its own message, so any other failure is still an error.
- */
-const MISSING_ACCOUNT: Partial<Record<UalaSource, RegExp>> = {
-  "checking:USD": /no ten[ée]s caja de ahorro en dólares/iu,
-  credit_card: /HTTP 404\b.*no encontró el recurso/isu,
-};
 
 function fetchSource(
   callTool: UalaToolCaller,
@@ -121,10 +111,10 @@ async function readSource(
   try {
     raw = await fetchSource(callTool, source, limit);
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
     if (
-      !isConnectionError(err) &&
-      MISSING_ACCOUNT[source]?.test(message.normalize("NFC"))
+      source !== "checking:ARS" &&
+      err instanceof UalaToolError &&
+      err.missingAccount
     ) {
       return { rowCount: 0, movements: [], issues: [] };
     }
@@ -190,9 +180,9 @@ function uniqueByKey(movements: readonly ParsedMovement[]): ParsedMovement[] {
   return [...byKey.values()];
 }
 
-function toDetected(movement: ParsedMovement): UalaDetectedTransaction {
+function toDetected(movement: ParsedMovement): UalaMovement {
   const { finality: _finality, repeatOf: _repeatOf, ...rest } = movement;
-  return { ...rest, id: rest.ualaId };
+  return rest;
 }
 
 async function pollSource(
@@ -297,18 +287,24 @@ export async function detectNewUalaTransactions(
   options: {
     limit?: number;
     initialize?: boolean;
-    /** Defaults to one MCP session per call. */
+    /** Defaults to a single MCP session for the whole poll. */
     callTool?: UalaToolCaller;
   } = {},
 ): Promise<UalaPollResult> {
+  const { callTool } = options;
+  if (!callTool) {
+    return await withUalaSession(principalId, (sessionCall) =>
+      detectNewUalaTransactions(principalId, {
+        ...options,
+        callTool: sessionCall,
+      }),
+    );
+  }
   const limit = Math.min(
     Math.max(options.limit ?? DEFAULT_LIMIT, 1),
     MAX_LIMIT,
   );
   const persist = options.initialize !== false;
-  const callTool: UalaToolCaller =
-    options.callTool ??
-    ((toolName, args) => callUalaTool(principalId, toolName, args));
   const sources: UalaSourcePoll[] = [];
 
   for (const source of UALA_SOURCES) {
