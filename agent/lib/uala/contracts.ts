@@ -45,7 +45,12 @@ export type StoredMovement = UalaMovement & {
   status: MovementStatus;
   detectedAt: string;
   sentAt: string | null;
-  /** eve session the movement was last sent to. */
+  /** eve session it was last sent to; null again when that turn failed. */
   sessionId: string | null;
+  /** How many times it was sent. */
   attempts: number;
+  /** How many of those ended in a turn that failed or was cancelled. */
+  failures: number;
+  /** After a failure, not to be sent again before this (ISO time). */
+  retryAt: string | null;
 };
