@@ -1,264 +1,147 @@
-import { UALA_MCP_URL } from "./config.ts";
-import { markConnectionReauth } from "./connection-store.ts";
 import {
-  UalaError,
-  UalaReauthRequiredError,
-  UalaUnauthorizedError,
-} from "./errors.ts";
-import { httpFetch, type FetchImpl } from "./oauth.ts";
-import { getValidAccessToken } from "./tokens.ts";
+  type CallToolResult,
+  Client,
+  StreamableHTTPClientTransport,
+  UnauthorizedError,
+} from "@modelcontextprotocol/client";
+import {
+  HTTP_TIMEOUT_MS,
+  UALA_MCP_URL,
+  UALA_TOOL_ALLOWLIST,
+} from "./config.ts";
+import type { UalaToolCaller, WithUalaSession } from "./contracts.ts";
+import { UalaError, UalaToolError } from "./errors.ts";
+import { createUalaFetch, describeFailure, type FetchImpl } from "./http.ts";
+import { getValidAccessToken, rejectAccessToken } from "./tokens.ts";
 
-type McpResponse = {
-  status: number;
-  headers: Headers;
-  text: string;
-};
+type SessionOptions = { fetchImpl?: FetchImpl; timeoutMs?: number };
 
-type McpSession = {
-  sessionId: string | null;
-  token: string;
-};
+/**
+ * Runs `fn` with one MCP session for all its calls. A 401 means Ualá did not
+ * run the request, so only that request is repeated after refreshing, never
+ * `fn`. A 401 on the refreshed token leaves the connection waiting for reauth.
+ */
+export const withUalaSession = (async <T>(
+  principalId: string,
+  fn: (callTool: UalaToolCaller) => Promise<T>,
+  options: SessionOptions = {},
+): Promise<T> => {
+  const { fetchImpl = fetch, timeoutMs = HTTP_TIMEOUT_MS } = options;
+  let token = (await getValidAccessToken(principalId, { fetchImpl }))
+    .accessToken;
+  // Shared by every call of the session: parallel 401s refresh only once.
+  let refreshed: Promise<string> | undefined;
 
-function parseJsonRpc(
-  text: string,
-  contentType: string,
-  expectedId?: number,
-): Record<string, unknown> | null {
-  if (contentType.includes("text/event-stream")) {
-    let fallback: Record<string, unknown> | null = null;
-    for (const block of text.split(/\r?\n\r?\n/u)) {
-      const data = block
-        .split(/\r?\n/u)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trim())
-        .join("\n");
-      if (!data) {
-        continue;
+  const authorized = async <R>(attempt: () => Promise<R>): Promise<R> => {
+    const used = token;
+    try {
+      return await attempt();
+    } catch (err) {
+      if (!(err instanceof UnauthorizedError)) {
+        throw err instanceof UalaError
+          ? err
+          : new UalaError(
+              `No se pudo consultar Ualá (${describeFailure(err)}).`,
+            );
       }
-      try {
-        const parsed = JSON.parse(data) as unknown;
-        if (typeof parsed === "object" && parsed !== null) {
-          const record = parsed as Record<string, unknown>;
-          if (expectedId !== undefined && record.id === expectedId) {
-            return record;
-          }
-          fallback = record;
-        }
-      } catch {
-        // Ignore heartbeat or non-JSON SSE data.
+      if (refreshed && used === (await refreshed)) {
+        throw rejectAccessToken(principalId, used);
       }
+      refreshed ??= getValidAccessToken(principalId, {
+        rejectedToken: used,
+        fetchImpl,
+      }).then((access) => access.accessToken);
+      token = await refreshed;
+      return await authorized(attempt);
     }
-    return fallback;
-  }
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    return typeof parsed === "object" && parsed !== null
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-async function mcpPost(
-  fetchImpl: FetchImpl,
-  session: McpSession,
-  payload: Record<string, unknown>,
-): Promise<McpResponse> {
-  const headers: Record<string, string> = {
-    authorization: `Bearer ${session.token}`,
-    "content-type": "application/json",
-    accept: "application/json, text/event-stream",
   };
-  if (session.sessionId) {
-    headers["mcp-session-id"] = session.sessionId;
-  }
-  const res = await httpFetch(fetchImpl, UALA_MCP_URL, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(payload),
+
+  const { client, transport } = await authorized(async () => {
+    const session = createSession(() => token, fetchImpl, timeoutMs);
+    // connect() closes the client itself when the handshake fails.
+    await session.client.connect(session.transport, { timeout: timeoutMs });
+    return session;
   });
-  const sessionId = res.headers.get("mcp-session-id") ?? session.sessionId;
-  if (sessionId) {
-    session.sessionId = sessionId;
+  try {
+    return await fn(async (toolName, args = {}) => {
+      if (!(UALA_TOOL_ALLOWLIST as readonly string[]).includes(toolName)) {
+        throw new UalaError("Esa consulta de Ualá no está permitida.");
+      }
+      const result = await authorized(
+        async () =>
+          await client.callTool(
+            { name: toolName, arguments: args },
+            { timeout: timeoutMs },
+          ),
+      );
+      return readToolResult(toolName, result);
+    });
+  } finally {
+    // Best effort: an orphan session expires on Ualá's side.
+    await transport.terminateSession().catch(() => undefined);
+    await client.close().catch(() => undefined);
   }
-  const text = await res.text();
-  return { status: res.status, headers: res.headers, text };
+}) satisfies WithUalaSession;
+
+/** One-call session. Prefer `withUalaSession` for more than one call. */
+export async function callUalaTool<T = unknown>(
+  principalId: string,
+  toolName: string,
+  args: Record<string, unknown> = {},
+  options: SessionOptions = {},
+): Promise<T> {
+  return await withUalaSession(
+    principalId,
+    async (callTool) => (await callTool(toolName, args)) as T,
+    options,
+  );
 }
 
-function extractToolResult(
-  message: Record<string, unknown>,
-): unknown {
-  const result = message.result as Record<string, unknown> | undefined;
-  if (!result) {
-    const error = message.error as Record<string, unknown> | undefined;
-    if (error) {
-      throw new UalaError(
-        `Ualá MCP devolvió un error: ${String(error.message ?? "desconocido")}`,
-      );
-    }
-    throw new UalaError("Respuesta MCP de Ualá sin result.");
-  }
-  const content = Array.isArray(result.content)
-    ? (result.content as Array<Record<string, unknown>>)
-    : [];
-  const textParts = content
-    .filter((part) => part.type === "text" && typeof part.text === "string")
-    .map((part) => String(part.text));
-  if (result.isError === true) {
-    throw new UalaError(
-      `Ualá MCP: ${textParts.join(" ").slice(0, 500) || "la tool falló"}`,
+function createSession(
+  getToken: () => string,
+  fetchImpl: FetchImpl,
+  timeoutMs: number,
+) {
+  const ualaFetch = createUalaFetch(fetchImpl, { timeoutMs });
+  const transport = new StreamableHTTPClientTransport(new URL(UALA_MCP_URL), {
+    authProvider: { token: async () => getToken() },
+    // The SDK opens a GET stream for server notifications, which nook does
+    // not use. 405 is the protocol's "no such stream", so answer it locally.
+    fetch: async (url, init) =>
+      init?.method === "GET"
+        ? new Response(null, { status: 405 })
+        : await ualaFetch(url, init),
+    reconnectionOptions: {
+      initialReconnectionDelay: 0,
+      maxReconnectionDelay: 0,
+      reconnectionDelayGrowFactor: 1,
+      maxRetries: 0,
+    },
+  });
+  return { client: new Client({ name: "nook", version: "0.1.0" }), transport };
+}
+
+function readToolResult(toolName: string, result: CallToolResult): unknown {
+  const text = result.content
+    .map((part) => (part.type === "text" ? part.text : ""))
+    .join("");
+  if (result.isError) {
+    const status = /\bHTTP (\d{3})\b/iu.exec(text)?.[1];
+    const notFound = /no encontró el recurso/iu.test(text);
+    throw new UalaToolError(
+      toolName,
+      status ? Number(status) : notFound ? 404 : null,
     );
   }
   if (result.structuredContent !== undefined) {
     return result.structuredContent;
   }
-  if (textParts.length === 1) {
-    const text = textParts[0] ?? "";
-    try {
-      return JSON.parse(text) as unknown;
-    } catch {
-      return text;
-    }
-  }
-  if (textParts.length > 1) {
-    return textParts;
-  }
-  return null;
-}
-
-async function runWithMcpToken<T>(
-  principalId: string,
-  fn: (session: McpSession) => Promise<T>,
-  fetchImpl: FetchImpl,
-): Promise<T> {
-  let tokenInfo = await getValidAccessToken(principalId, { fetchImpl });
-  const attempt = async (token: string): Promise<T> => {
-    const session: McpSession = { sessionId: null, token };
-    const init = await mcpPost(fetchImpl, session, {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-06-18",
-        capabilities: {},
-        clientInfo: { name: "nook", version: "0.1.0" },
-      },
-    });
-    if (init.status === 401) {
-      throw new UalaUnauthorizedError();
-    }
-    if (init.status !== 200) {
-      throw new UalaError(
-        `Ualá MCP initialize respondió ${init.status}: ${init.text.slice(0, 300)}`,
-      );
-    }
-    await mcpPost(fetchImpl, session, {
-      jsonrpc: "2.0",
-      method: "notifications/initialized",
-    });
-    return await fn(session);
-  };
   try {
-    return await attempt(tokenInfo.accessToken);
-  } catch (err) {
-    if (!(err instanceof UalaUnauthorizedError)) {
-      throw err;
-    }
-    tokenInfo = await getValidAccessToken(principalId, {
-      forceRefresh: true,
-      fetchImpl,
-    });
-    try {
-      return await attempt(tokenInfo.accessToken);
-    } catch (retryErr) {
-      if (retryErr instanceof UalaUnauthorizedError) {
-        markConnectionReauth(principalId, "token rechazado por Ualá MCP");
-        throw new UalaReauthRequiredError(
-          principalId,
-          "token rechazado por Ualá MCP",
-        );
-      }
-      throw retryErr;
-    }
+    return JSON.parse(text) as unknown;
+  } catch {
+    // Returning the raw text would look like "no movements" to the poller.
+    throw new UalaError(
+      `La consulta ${toolName} de Ualá devolvió una respuesta inválida.`,
+    );
   }
-}
-
-export async function callUalaTool<T = unknown>(
-  principalId: string,
-  toolName: string,
-  args: Record<string, unknown> = {},
-  options: { fetchImpl?: FetchImpl } = {},
-): Promise<T> {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  return await runWithMcpToken(
-    principalId,
-    async (session) => {
-      const res = await mcpPost(fetchImpl, session, {
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/call",
-        params: { name: toolName, arguments: args },
-      });
-      if (res.status === 401) {
-        throw new UalaUnauthorizedError();
-      }
-      if (res.status !== 200) {
-        throw new UalaError(
-          `Ualá MCP ${toolName} respondió ${res.status}: ${res.text.slice(0, 300)}`,
-        );
-      }
-      const message = parseJsonRpc(
-        res.text,
-        res.headers.get("content-type") ?? "",
-        2,
-      );
-      if (!message) {
-        throw new UalaError(`Respuesta MCP inválida de Ualá en ${toolName}.`);
-      }
-      return extractToolResult(message) as T;
-    },
-    fetchImpl,
-  );
-}
-
-export async function listUalaTools(
-  principalId: string,
-  options: { fetchImpl?: FetchImpl } = {},
-): Promise<Array<{ name: string; description?: string }>> {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  return await runWithMcpToken(
-    principalId,
-    async (session) => {
-      const res = await mcpPost(fetchImpl, session, {
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/list",
-        params: {},
-      });
-      if (res.status === 401) {
-        throw new UalaUnauthorizedError();
-      }
-      if (res.status !== 200) {
-        throw new UalaError(
-          `Ualá MCP tools/list respondió ${res.status}: ${res.text.slice(0, 300)}`,
-        );
-      }
-      const message = parseJsonRpc(
-        res.text,
-        res.headers.get("content-type") ?? "",
-        2,
-      );
-      const result = message?.result as Record<string, unknown> | undefined;
-      const tools = Array.isArray(result?.tools)
-        ? (result.tools as Array<Record<string, unknown>>)
-        : [];
-      return tools.map((tool) => ({
-        name: String(tool.name),
-        description:
-          typeof tool.description === "string" ? tool.description : undefined,
-      }));
-    },
-    fetchImpl,
-  );
 }

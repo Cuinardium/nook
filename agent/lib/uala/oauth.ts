@@ -1,315 +1,299 @@
 import crypto from "node:crypto";
-import { log } from "../log.ts";
 import {
-  HTTP_TIMEOUT_MS,
-  UALA_BASE_URL,
-  UALA_MCP_URL,
-  UALA_READ_SCOPE,
-} from "./config.ts";
+  discoverAuthorizationServerMetadata,
+  exchangeAuthorization,
+  type FetchLike,
+  type OAuthMetadata,
+  registerClient,
+  startAuthorization,
+} from "@modelcontextprotocol/client";
+import { log } from "../log.ts";
+import { UALA_BASE_URL, UALA_MCP_URL, UALA_READ_SCOPE } from "./config.ts";
 import {
   deleteConnection,
+  deleteOAuthClient,
+  findOAuthClient,
   getConnection,
+  getConnectionInfo,
   getOAuthClientById,
-  getOAuthClientByRedirectUri,
   saveConnection,
   saveOAuthClient,
   type UalaOAuthClientRecord,
 } from "./connection-store.ts";
-import { UalaError } from "./errors.ts";
+import { UalaError, UalaRequestError } from "./errors.ts";
+import { describeFailure, type FetchImpl, ualaRequest } from "./http.ts";
+import { withRefreshLock } from "./refresh-lock.ts";
 
-export type FetchImpl = typeof fetch;
-
-type OAuthMetadata = {
-  authorization_endpoint: string;
-  token_endpoint: string;
-  registration_endpoint: string;
-  revocation_endpoint?: string;
-  scopes_supported?: string[];
+/** An authorization in progress; it lives only in the CLI's memory. */
+export type UalaAuthorization = {
+  principalId: string;
+  redirectUri: string;
+  clientId: string;
+  url: string;
+  state: string;
+  verifier: string;
 };
 
-type ProtectedResourceMetadata = {
-  resource?: string;
-  authorization_servers?: string[];
-  scopes_supported?: string[];
-};
-
-type TokenResponse = {
-  access_token: string;
-  token_type?: string;
-  expires_in?: number;
-  refresh_token?: string;
-  scope?: string;
-};
-
-export async function httpFetch(
-  fetchImpl: FetchImpl,
-  url: string,
-  init: RequestInit = {},
-): Promise<Response> {
-  return await fetchImpl(url, {
-    ...init,
-    signal: init.signal ?? AbortSignal.timeout(HTTP_TIMEOUT_MS),
-  });
-}
-
-async function fetchJson<T>(
-  fetchImpl: FetchImpl,
-  url: string,
-  init: RequestInit = {},
-): Promise<T> {
-  const res = await httpFetch(fetchImpl, url, {
-    ...init,
-    headers: { accept: "application/json", ...(init.headers ?? {}) },
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new UalaError(
-      `Ualá respondió ${res.status} en ${new URL(url).pathname}: ${text.slice(0, 300)}`,
-    );
-  }
-  return JSON.parse(text) as T;
-}
-
+/**
+ * Discovers Ualá's OAuth endpoints. The SDK already rejects a foreign issuer;
+ * the endpoints get the same check because codes, tokens and the user's
+ * browser are sent to them.
+ */
 export async function getUalaMetadata(
   fetchImpl: FetchImpl = fetch,
-): Promise<{ oauth: OAuthMetadata; resource: ProtectedResourceMetadata }> {
-  const [oauth, resource] = await Promise.all([
-    fetchJson<OAuthMetadata>(
-      fetchImpl,
-      `${UALA_BASE_URL}/.well-known/oauth-authorization-server`,
-    ),
-    fetchJson<ProtectedResourceMetadata>(
-      fetchImpl,
-      `${UALA_BASE_URL}/.well-known/oauth-protected-resource/mcp`,
-    ),
-  ]);
-  return { oauth, resource };
+): Promise<OAuthMetadata> {
+  const metadata = (await ualaRequest(
+    fetchImpl,
+    "leer la configuración OAuth de Ualá",
+    async (fetchFn) =>
+      await discoverAuthorizationServerMetadata(UALA_BASE_URL, { fetchFn }),
+  )) as OAuthMetadata | undefined;
+  if (!metadata) {
+    throw new UalaError("Ualá no publicó su configuración OAuth.");
+  }
+  for (const endpoint of [
+    metadata.authorization_endpoint,
+    metadata.token_endpoint,
+    metadata.registration_endpoint,
+    metadata.revocation_endpoint,
+  ]) {
+    if (endpoint && URL.parse(endpoint)?.origin !== UALA_BASE_URL) {
+      throw new UalaError(
+        "La configuración OAuth de Ualá apunta fuera de su dominio.",
+      );
+    }
+  }
+  return metadata;
 }
 
-export async function ensureClientForRedirect(
+export function clientInformation(client: UalaOAuthClientRecord) {
+  return {
+    client_id: client.clientId,
+    client_secret: client.clientSecret ?? undefined,
+  };
+}
+
+/** OAuth errors that mean the registered client itself no longer works. */
+export function isUnusableClient(oauthCode: string): boolean {
+  return oauthCode === "invalid_client" || oauthCode === "unauthorized_client";
+}
+
+async function ensureClient(
   redirectUri: string,
-  fetchImpl: FetchImpl = fetch,
+  metadata: OAuthMetadata,
+  fetchImpl: FetchImpl,
 ): Promise<UalaOAuthClientRecord> {
-  const existing = getOAuthClientByRedirectUri(redirectUri);
+  const existing = findOAuthClient(redirectUri, UALA_READ_SCOPE);
   if (existing) {
     return existing;
   }
-  const { oauth } = await getUalaMetadata(fetchImpl);
-  const registration = await fetchJson<Record<string, unknown>>(
+  const registered = await ualaRequest(
     fetchImpl,
-    oauth.registration_endpoint,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        client_name: "nook self-hosted",
-        redirect_uris: [redirectUri],
-        grant_types: ["authorization_code", "refresh_token"],
-        response_types: ["code"],
-        token_endpoint_auth_method: "none",
-        scope: UALA_READ_SCOPE,
+    "registrar nook en Ualá",
+    async (fetchFn) =>
+      await registerClient(UALA_BASE_URL, {
+        metadata,
+        clientMetadata: {
+          client_name: "nook self-hosted",
+          redirect_uris: [redirectUri],
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          token_endpoint_auth_method: "none",
+          scope: UALA_READ_SCOPE,
+        },
+        fetchFn,
       }),
-    },
   );
-  const clientId = registration.client_id;
-  if (typeof clientId !== "string" || clientId.length === 0) {
-    throw new UalaError("El registro dinámico de Ualá no devolvió client_id.");
-  }
-  const clientSecret =
-    typeof registration.client_secret === "string"
-      ? registration.client_secret
-      : null;
-  saveOAuthClient({
-    clientId,
+  const client = {
+    clientId: registered.client_id,
     redirectUri,
-    clientSecret,
-    registration,
-  });
-  log.info({ event: "uala.client_registered", redirectUri });
-  return {
-    clientId,
-    redirectUri,
-    clientSecret,
-    registration,
-    createdAt: new Date().toISOString(),
+    clientSecret: registered.client_secret ?? null,
   };
+  saveOAuthClient({ ...client, scope: UALA_READ_SCOPE });
+  log.info({ event: "uala.client_registered", redirectUri });
+  return client;
 }
 
 export async function startUalaAuthorization(input: {
   principalId: string;
   redirectUri: string;
   fetchImpl?: FetchImpl;
-}): Promise<{
-  url: string;
-  state: string;
-  verifier: string;
-  redirectUri: string;
-  client: UalaOAuthClientRecord;
-}> {
-  const fetchImpl = input.fetchImpl ?? fetch;
-  const [{ oauth }, client] = await Promise.all([
-    getUalaMetadata(fetchImpl),
-    ensureClientForRedirect(input.redirectUri, fetchImpl),
-  ]);
-  const verifier = crypto.randomBytes(48).toString("base64url");
-  const challenge = crypto
-    .createHash("sha256")
-    .update(verifier)
-    .digest("base64url");
+}): Promise<UalaAuthorization> {
+  const { principalId, redirectUri, fetchImpl = fetch } = input;
+  const metadata = await getUalaMetadata(fetchImpl);
+  const client = await ensureClient(redirectUri, metadata, fetchImpl);
   const state = crypto.randomBytes(24).toString("base64url");
-  const url = new URL(oauth.authorization_endpoint);
-  url.searchParams.set("response_type", "code");
-  url.searchParams.set("client_id", client.clientId);
-  url.searchParams.set("redirect_uri", input.redirectUri);
-  url.searchParams.set("scope", UALA_READ_SCOPE);
-  url.searchParams.set("state", state);
-  url.searchParams.set("code_challenge", challenge);
-  url.searchParams.set("code_challenge_method", "S256");
-  url.searchParams.set("resource", UALA_MCP_URL);
-  return {
-    url: url.toString(),
-    state,
-    verifier,
-    redirectUri: input.redirectUri,
-    client,
-  };
+  try {
+    const { authorizationUrl, codeVerifier } = await startAuthorization(
+      UALA_BASE_URL,
+      {
+        metadata,
+        clientInformation: clientInformation(client),
+        redirectUrl: redirectUri,
+        scope: UALA_READ_SCOPE,
+        state,
+        resource: UALA_MCP_URL,
+      },
+    );
+    return {
+      principalId,
+      redirectUri,
+      clientId: client.clientId,
+      url: authorizationUrl.toString(),
+      state,
+      verifier: codeVerifier,
+    };
+  } catch {
+    throw new UalaError("Ualá no soporta el flujo OAuth que usa nook.");
+  }
 }
 
-export function expiresAtFrom(expiresIn: unknown): number {
+export function expiresAtFrom(expiresIn: number | undefined): number {
   const seconds =
-    typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0
+    expiresIn !== undefined && Number.isFinite(expiresIn) && expiresIn > 0
       ? expiresIn
       : 3600;
   return Date.now() + seconds * 1000;
 }
 
-export function validateTokenResponse(raw: unknown): TokenResponse {
-  if (typeof raw !== "object" || raw === null) {
-    throw new UalaError("Respuesta de token inválida de Ualá.");
-  }
-  const record = raw as Record<string, unknown>;
-  if (
-    typeof record.access_token !== "string" ||
-    record.access_token.length === 0
-  ) {
-    throw new UalaError("Ualá no devolvió access_token.");
-  }
-  return {
-    access_token: record.access_token,
-    token_type:
-      typeof record.token_type === "string" ? record.token_type : "Bearer",
-    expires_in:
-      typeof record.expires_in === "number" ? record.expires_in : undefined,
-    refresh_token:
-      typeof record.refresh_token === "string" && record.refresh_token.length > 0
-        ? record.refresh_token
-        : undefined,
-    scope: typeof record.scope === "string" ? record.scope : undefined,
-  };
-}
-
-export async function completeUalaAuthorization(input: {
-  principalId: string;
-  redirectUri: string;
-  code: string;
-  verifier: string;
-  fetchImpl?: FetchImpl;
-}): Promise<{ scope: string; expiresAt: number }> {
-  const fetchImpl = input.fetchImpl ?? fetch;
-  const client = getOAuthClientByRedirectUri(input.redirectUri);
+export async function completeUalaAuthorization(
+  authorization: UalaAuthorization,
+  callback: { code: string; iss?: string },
+  fetchImpl: FetchImpl = fetch,
+): Promise<{ scope: string; expiresAt: number }> {
+  const { principalId, redirectUri, clientId } = authorization;
+  const client = getOAuthClientById(clientId);
   if (!client) {
-    throw new UalaError(
-      "No hay un cliente OAuth registrado para esa redirect_uri.",
+    throw new UalaError("No se encontró el cliente OAuth de esta alta.");
+  }
+  const metadata = await getUalaMetadata(fetchImpl);
+  let tokens: Awaited<ReturnType<typeof exchangeAuthorization>>;
+  try {
+    tokens = await ualaRequest(
+      fetchImpl,
+      "canjear el código de autorización de Ualá",
+      async (fetchFn) =>
+        await exchangeAuthorization(UALA_BASE_URL, {
+          metadata,
+          clientInformation: clientInformation(client),
+          authorizationCode: callback.code,
+          iss: callback.iss,
+          codeVerifier: authorization.verifier,
+          redirectUri,
+          resource: UALA_MCP_URL,
+          fetchFn,
+        }),
     );
+  } catch (err) {
+    if (
+      err instanceof UalaRequestError &&
+      err.oauthCode &&
+      isUnusableClient(err.oauthCode)
+    ) {
+      deleteOAuthClient(clientId);
+    }
+    throw err;
   }
-  const { oauth } = await getUalaMetadata(fetchImpl);
-  const params = new URLSearchParams({
-    grant_type: "authorization_code",
-    code: input.code,
-    redirect_uri: input.redirectUri,
-    client_id: client.clientId,
-    code_verifier: input.verifier,
-    resource: UALA_MCP_URL,
-  });
-  if (client.clientSecret) {
-    params.set("client_secret", client.clientSecret);
-  }
-  const res = await httpFetch(fetchImpl, oauth.token_endpoint, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      accept: "application/json",
-    },
-    body: params,
-  });
-  const text = await res.text();
-  if (!res.ok) {
+  // RFC 6749 §5.1: a response without scope granted exactly what was asked.
+  const scope = tokens.scope ?? UALA_READ_SCOPE;
+  const allowed = UALA_READ_SCOPE.split(" ");
+  const excessive = scope
+    .split(/\s+/u)
+    .some((item) => item !== "" && !allowed.includes(item));
+  if (excessive || !tokens.refresh_token) {
+    await revokeRemote(
+      client,
+      tokens.refresh_token
+        ? { token: tokens.refresh_token, hint: "refresh_token" }
+        : { token: tokens.access_token, hint: "access_token" },
+      metadata,
+      fetchImpl,
+    ).catch(() => false);
     throw new UalaError(
-      `Ualá rechazó el código de autorización (${res.status}): ${text.slice(0, 300)}`,
+      excessive
+        ? "Ualá otorgó más permisos que los de solo lectura pedidos; la conexión no se guardó. Revisá las conexiones en la app de Ualá."
+        : "Ualá no devolvió refresh_token; la conexión no se guardó.",
     );
-  }
-  const tokens = validateTokenResponse(JSON.parse(text));
-  if (!tokens.refresh_token) {
-    throw new UalaError("Ualá no devolvió refresh_token.");
   }
   const expiresAt = expiresAtFrom(tokens.expires_in);
   saveConnection({
-    principalId: input.principalId,
-    clientId: client.clientId,
-    redirectUri: input.redirectUri,
+    principalId,
+    clientId,
+    redirectUri,
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token,
-    tokenType: tokens.token_type ?? "Bearer",
-    scope: tokens.scope ?? UALA_READ_SCOPE,
+    scope,
     expiresAt,
   });
-  log.info({
-    event: "uala.connected",
-    principalId: input.principalId,
-    scope: tokens.scope ?? UALA_READ_SCOPE,
-  });
-  return { scope: tokens.scope ?? UALA_READ_SCOPE, expiresAt };
+  log.info({ event: "uala.connected", principalId, scope });
+  return { scope, expiresAt };
 }
 
+/** RFC 7009. Hand-written because the SDK has no revocation call. */
+async function revokeRemote(
+  client: UalaOAuthClientRecord,
+  { token, hint }: { token: string; hint: "refresh_token" | "access_token" },
+  metadata: OAuthMetadata,
+  fetchImpl: FetchImpl,
+): Promise<boolean> {
+  const endpoint = metadata.revocation_endpoint;
+  if (!endpoint) {
+    return false;
+  }
+  const body = new URLSearchParams({
+    token,
+    token_type_hint: hint,
+    client_id: client.clientId,
+  });
+  if (client.clientSecret) {
+    body.set("client_secret", client.clientSecret);
+  }
+  return await ualaRequest(
+    fetchImpl,
+    "revocar el acceso en Ualá",
+    async (fetchFn: FetchLike) => {
+      const res = await fetchFn(endpoint, { method: "POST", body });
+      await res.body?.cancel();
+      return res.ok;
+    },
+  );
+}
+
+/**
+ * Revokes the grant at Ualá when possible and always deletes it locally.
+ * Losing NOOK_TOKEN_KEY makes the tokens unreadable, but must not leave the
+ * user stuck with a connection they cannot remove: `revokedRemote: false`
+ * tells the caller to send them to the Ualá app.
+ */
 export async function revokeUalaConnection(
   principalId: string,
   fetchImpl: FetchImpl = fetch,
 ): Promise<{ revokedRemote: boolean; hadConnection: boolean }> {
-  const connection = getConnection(principalId);
-  if (!connection) {
-    return { revokedRemote: false, hadConnection: false };
-  }
-  const client = getOAuthClientById(connection.clientId);
-  let revokedRemote = false;
-  try {
-    const { oauth } = await getUalaMetadata(fetchImpl);
-    if (oauth.revocation_endpoint && client) {
-      const params = new URLSearchParams({
-        token: connection.refreshToken,
-        token_type_hint: "refresh_token",
-        client_id: client.clientId,
-      });
-      if (client.clientSecret) {
-        params.set("client_secret", client.clientSecret);
-      }
-      const res = await httpFetch(fetchImpl, oauth.revocation_endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/x-www-form-urlencoded",
-          accept: "application/json",
-        },
-        body: params,
-      });
-      revokedRemote = res.ok;
+  return await withRefreshLock(principalId, async () => {
+    if (!getConnectionInfo(principalId)) {
+      return { revokedRemote: false, hadConnection: false };
     }
-  } catch (err) {
-    log.warn({
-      event: "uala.revoke_remote_failed",
-      principalId,
-      msg: err instanceof Error ? err.message : String(err),
-    });
-  }
-  deleteConnection(principalId);
-  log.info({ event: "uala.revoked", principalId, revokedRemote });
-  return { revokedRemote, hadConnection: true };
+    let revokedRemote = false;
+    try {
+      const connection = getConnection(principalId);
+      const client = connection && getOAuthClientById(connection.clientId);
+      if (connection && client) {
+        revokedRemote = await revokeRemote(
+          client,
+          { token: connection.refreshToken, hint: "refresh_token" },
+          await getUalaMetadata(fetchImpl),
+          fetchImpl,
+        );
+      }
+    } catch (err) {
+      log.warn({
+        event: "uala.revoke_remote_failed",
+        principalId,
+        msg: describeFailure(err),
+      });
+    }
+    deleteConnection(principalId);
+    log.info({ event: "uala.revoked", principalId, revokedRemote });
+    return { revokedRemote, hadConnection: true };
+  });
 }

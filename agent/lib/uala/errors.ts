@@ -25,4 +25,29 @@ export class UalaReauthRequiredError extends UalaError {
   }
 }
 
-export class UalaUnauthorizedError extends Error {}
+/** A request to Ualá failed. `oauthCode` is only set for a genuine OAuth rejection. */
+export class UalaRequestError extends UalaError {
+  readonly oauthCode: string | null;
+
+  constructor(message: string, oauthCode: string | null = null) {
+    super(message);
+    this.name = "UalaRequestError";
+    this.oauthCode = oauthCode;
+  }
+}
+
+/**
+ * The tool ran and answered `isError`. `status` is the upstream status Ualá
+ * reports inside the text: 404 is how it says the user has no credit card.
+ */
+export class UalaToolError extends UalaError {
+  readonly status: number | null;
+
+  constructor(toolName: string, status: number | null) {
+    super(
+      `La consulta ${toolName} de Ualá falló${status ? ` (HTTP ${status})` : ""}.`,
+    );
+    this.name = "UalaToolError";
+    this.status = status;
+  }
+}
