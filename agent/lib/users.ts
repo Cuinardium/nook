@@ -1,5 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { openNookDb } from "./db.ts";
+import { log } from "./log.ts";
+import { purgeUalaData } from "./uala/purge.ts";
 
 export type ForgeKind = "gitea" | "github";
 
@@ -99,6 +101,7 @@ function seedFromLegacyEnv(db: DatabaseSync): void {
       );
       continue;
     }
+    purgeUalaData(u.principalId);
     insert.run(
       u.principalId,
       u.telegramUserId,
@@ -167,9 +170,18 @@ export function getUserByPrincipal(
   return getUsers().find((u) => u.principalId === principalId) ?? null;
 }
 
-/** Alta. Throws on duplicate principal or Telegram id. */
+/**
+ * Alta. Throws on duplicate principal or Telegram id. A new principal starts
+ * without bank data: anything stored under that name belonged to someone else.
+ */
 export function addUser(user: NookUser): void {
-  openDb()
+  const database = openDb();
+  // Purge before the insert so the user never exists with inherited data, and
+  // skip it for a registered principal, whose failed alta must change nothing.
+  if (!getUserByPrincipal(user.principalId)) {
+    purgeUalaData(user.principalId);
+  }
+  database
     .prepare(
       `INSERT INTO users
          (principal_id, telegramUserId, repoUrl, forge, forgeUsername, token, createdAt)
@@ -192,4 +204,42 @@ export function removeUser(principalId: string): boolean {
     .prepare("DELETE FROM users WHERE principal_id = ?")
     .run(principalId);
   return Number(result.changes) > 0;
+}
+
+/**
+ * What happened to the Ualá grant on the bank's side. "failed" means it may
+ * still be valid there and has to be revoked by hand.
+ */
+export type RemoteRevocation = "revoked" | "none" | "failed";
+
+/**
+ * Baja including the bank data, which is purged even when the user row is
+ * already gone. `revoke` is injected so the registry, which every Telegram
+ * message loads, does not depend on the OAuth client.
+ */
+export async function removeUserWithBankData(
+  principalId: string,
+  revoke: (
+    principalId: string,
+  ) => Promise<{ revokedRemote: boolean; hadConnection: boolean }>,
+): Promise<{ removed: boolean; revocation: RemoteRevocation }> {
+  let revocation: RemoteRevocation;
+  try {
+    const result = await revoke(principalId);
+    if (result.revokedRemote) {
+      revocation = "revoked";
+    } else {
+      revocation = result.hadConnection ? "failed" : "none";
+    }
+  } catch (err) {
+    // Typically a missing NOOK_TOKEN_KEY: the stored tokens are unreadable.
+    revocation = "failed";
+    log.warn({
+      event: "users.revoke_failed",
+      principalId,
+      msg: err instanceof Error ? err.message : String(err),
+    });
+  }
+  purgeUalaData(principalId);
+  return { removed: removeUser(principalId), revocation };
 }
