@@ -66,10 +66,15 @@ export default defineTool({
   outputSchema,
   toModelOutput: ledgerModelOutput,
   approval: {
-    // Always asks. eve runs this again once approved, before `execute`: the
-    // card is already settled then, so what it showed must stay as it was.
+    // Asks whenever something could be pushed. With no sha there is nothing to
+    // approve, and `pushPending` pushes nothing without an approved sha, so
+    // `execute` may go ahead and report why. eve runs this again once approved,
+    // before `execute`: the card is already settled then, so what it showed
+    // must stay as it was.
     request: async (ctx) => {
-      if (shownOnCard.get()?.callId !== ctx.callId) {
+      const shown = shownOnCard.get();
+      let sha = shown?.sha ?? null;
+      if (shown?.callId !== ctx.callId) {
         const user = resolveToolUser(
           "push",
           ctx.session.auth.current,
@@ -77,9 +82,12 @@ export default defineTool({
         );
         const preview = await previewPush(await ctx.getSandbox(), user);
         shownOnCard.update(() => ({ callId: ctx.callId, sha: preview.sha }));
-        cardText.set(ctx.callId, preview.summary);
+        sha = preview.sha;
+        if (sha) {
+          cardText.set(ctx.callId, preview.summary);
+        }
       }
-      return "user-approval" as const;
+      return sha ? "user-approval" : "not-applicable";
     },
     prompt: ({ callId }) => {
       const summary = cardText.get(callId);
