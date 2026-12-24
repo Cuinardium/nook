@@ -1,9 +1,10 @@
+import { defineState } from "eve/context";
 import { defineTool } from "eve/tools";
-import { always } from "eve/tools/approval";
 import { z } from "zod";
 import {
   ledgerModelOutput,
   outcomeSchema,
+  previewPush,
   pushPending,
   type LedgerOutcome,
 } from "../lib/ledger-repo.ts";
@@ -12,12 +13,25 @@ import { sessionOwner } from "../lib/owner.ts";
 import { resolveToolUser, telegramUserIdOf } from "../lib/caller.ts";
 
 /**
- * The only door to the network. Local git (add, commit, rebase --continue…)
- * is free via `bash`; this tool only rebases onto the remote and pushes,
- * with credentials injected per operation. Approval is blind by design
- * (option C): the card just says "push pending commits?", the user trusts
- * the agent's criteria for what is in them.
+ * The only door out. Local git (add, commit, rebase --continue…) is free via
+ * `bash`; this tool rebases onto the remote and pushes, from the app runtime.
+ *
+ * The approval card describes the commits as the runtime read them, and the
+ * approval is good for that exact commit: `execute` refuses if HEAD changed.
  */
+
+/** Commit shown on the last card. Durable, since an approval can take days. */
+const shownOnCard = defineState(
+  "nook.push-approval",
+  (): { callId: string; sha: string | null } | null => null,
+);
+
+/**
+ * Card text, handed from the async request policy to the sync prompt callback.
+ * eve calls the second right after the first, in the same process.
+ */
+const cardText = new Map<string, string>();
+
 export const outputSchema = outcomeSchema;
 export type PushOutput = LedgerOutcome;
 
@@ -47,13 +61,39 @@ export function auditProjection(raw: unknown): LogFields {
 
 export default defineTool({
   description:
-    "Pushea al remoto del ledger en /workspace/ledger: rebasea los commits locales sobre el remoto y los pushea (pide aprobación, a ciegas: no muestra el contenido). El git local (add, commit, resolver conflictos) lo hacés vos con bash. Devuelve un status estructurado; nunca pongas credenciales ni toques el remote a mano.",
+    "Pushea al remoto del ledger en /workspace/ledger: rebasea los commits locales sobre el remoto y los pushea (pide aprobación: la tarjeta le muestra al usuario un resumen de los commits; si los cambiás después, hay que pedirla de nuevo). El git local (add, commit, resolver conflictos) lo hacés vos con bash. Devuelve un status estructurado; nunca pongas credenciales ni toques el remote a mano.",
   inputSchema: z.object({}),
   outputSchema,
   toModelOutput: ledgerModelOutput,
   approval: {
-    request: always(),
-    prompt: () => "Confirmar push\n\nPusheo los commits pendientes al remoto.",
+    // Asks whenever something could be pushed. With no sha there is nothing to
+    // approve, and `pushPending` pushes nothing without an approved sha, so
+    // `execute` may go ahead and report why. eve runs this again once approved,
+    // before `execute`: the card is already settled then, so what it showed
+    // must stay as it was.
+    request: async (ctx) => {
+      const shown = shownOnCard.get();
+      let sha = shown?.sha ?? null;
+      if (shown?.callId !== ctx.callId) {
+        const user = resolveToolUser(
+          "push",
+          ctx.session.auth.current,
+          sessionOwner.get(),
+        );
+        const preview = await previewPush(await ctx.getSandbox(), user);
+        shownOnCard.update(() => ({ callId: ctx.callId, sha: preview.sha }));
+        sha = preview.sha;
+        if (sha) {
+          cardText.set(ctx.callId, preview.summary);
+        }
+      }
+      return sha ? "user-approval" : "not-applicable";
+    },
+    prompt: ({ callId }) => {
+      const summary = cardText.get(callId);
+      cardText.delete(callId);
+      return `Confirmar push\n\n${summary ?? "No pude armar el resumen de los commits."}`;
+    },
     // Only the requester may settle the push. Messages and button presses
     // both carry eve's Telegram identity (channels/telegram.ts), so the
     // verified Telegram ids of both sides must match.
@@ -69,8 +109,8 @@ export default defineTool({
     },
   },
   async execute(_input, ctx) {
-    // Credentials are injected per operation (post-approval); resolving the
-    // user here means a removed principal fails closed before any git work.
+    // Resolving the user again after the approval means a removed principal
+    // fails closed before any git work.
     // Fall back to the captured owner when the turn carries no session auth.
     const user = resolveToolUser(
       "push",
@@ -79,6 +119,8 @@ export default defineTool({
     );
 
     const sb = await ctx.getSandbox();
-    return await pushPending(sb, user);
+    const shown = shownOnCard.get();
+    const approvedSha = shown?.callId === ctx.callId ? shown.sha : null;
+    return await pushPending(sb, user, approvedSha);
   },
 });

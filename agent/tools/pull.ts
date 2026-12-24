@@ -12,7 +12,7 @@ import { resolveToolUser } from "../lib/caller.ts";
 
 /**
  * The read side of the network door. Brings remote changes in (fetch +
- * rebase) without pushing anything, with credentials injected per operation.
+ * rebase) without pushing anything; the fetch runs in the app runtime.
  * No approval: it never publishes local work. Local commits (if any) are
  * rebased onto the remote and left unpushed — run `push` afterwards.
  */

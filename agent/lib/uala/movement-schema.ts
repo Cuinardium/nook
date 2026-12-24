@@ -4,9 +4,11 @@ import type { UalaMovement, UalaSource } from "./contracts.ts";
 import { UalaError } from "./errors.ts";
 
 /**
- * How Ualá's tool responses are read. UNVERIFIED: no real response has been
- * captured yet; names come from the first version of this integration. With a
- * real sample, the four constants below are the only thing to adjust.
+ * How Ualá's tool responses are read. Confirmed on the real server: the
+ * `transactions` envelope, newest first, the states PROCESSED, CREATED and
+ * CANCELED, and the fields of an ARS account row: transaction_id, date (UTC),
+ * amount (positive), currency, operation_type, status, type, title, subtitle.
+ * UNVERIFIED: credit card and USD rows. The constants below are all to adjust.
  *
  * Issues and errors go to logs and nook.db, so they name fields and types but
  * never values. The one exception is the name of an unknown state.
@@ -49,14 +51,14 @@ const FIELD_ALIASES = {
   ],
   amount: ["monto", "amount", "importe", "value"],
   currency: ["moneda", "currency"],
-  direction: ["sentido", "direction"],
+  direction: ["operation_type", "sentido", "direction"],
   state: ["estado", "status", "state"],
   type: ["tipo", "type"],
   title: ["titulo", "título", "title", "nombre", "merchant"],
-  detail: ["detalle", "detail", "description", "descripcion", "descripción"],
+  detail: ["subtitle", "detalle", "detail", "description", "descripcion", "descripción"],
 } as const;
 
-/** Only these states are delivered. PROCESSED is the only one seen so far. */
+/** Only these states are delivered. PROCESSED is the one Ualá documents. */
 const FINAL_STATES: ReadonlySet<string> = new Set([
   "PROCESSED",
   "PROCESADO",
@@ -287,6 +289,7 @@ function parseRow(row: unknown, source: UalaSource): ParsedRow | string[] {
     });
   }
   const { id, ...fields } = parsed.data;
+  fields.direction = fields.direction?.toUpperCase() ?? null;
   const movement = {
     ...fields,
     source,
@@ -429,6 +432,25 @@ export function movementTime(date: string | null): number | null {
     ? Date.parse(date)
     : Number.NaN;
   return Number.isFinite(time) ? time : null;
+}
+
+/**
+ * Date as the user lived it. Ualá sends UTC, where an evening purchase in
+ * Argentina already belongs to the next day. Other formats are left alone.
+ */
+export function localDate(date: string | null): string | null {
+  if (!date || !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$/u.test(date)) {
+    return date;
+  }
+  const time = Date.parse(date);
+  // sv-SE prints ISO order: 2026-12-24 20:39.
+  return Number.isFinite(time)
+    ? new Intl.DateTimeFormat("sv-SE", {
+        timeZone: process.env.NOOK_TIMEZONE ?? "America/Argentina/Buenos_Aires",
+        dateStyle: "short",
+        timeStyle: "short",
+      }).format(time)
+    : date;
 }
 
 /** Oldest first; movements without a readable date go last. */

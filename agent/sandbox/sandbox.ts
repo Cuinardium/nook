@@ -2,7 +2,7 @@ import { defineSandbox } from "eve/sandbox";
 import { DockerSandbox } from "eve/sandbox/docker";
 import { parseSandboxReadiness } from "../lib/audit-fields";
 import { getConfig } from "../lib/config";
-import { gitAuthFlag, withForgeCredentials } from "../lib/forge";
+import { cloneLedger } from "../lib/ledger-repo";
 import { log } from "../lib/log";
 import { nookUserOf } from "../lib/caller";
 
@@ -43,7 +43,10 @@ export const environment = DockerSandbox.environment({
 });
 
 export default defineSandbox(async ({ session }) => {
-  const sandbox = await environment.open();
+  // No egress, ever: the model runs bash in here and reads untrusted text.
+  // Docker fixes this when it creates the container (`--network none`), so it
+  // also holds after an idle stop. Only `prepare` above has network.
+  const sandbox = await environment.open({ networkPolicy: "deny-all" });
 
   const caller = session.auth.current?.principalId;
   if (!caller) {
@@ -58,16 +61,9 @@ export default defineSandbox(async ({ session }) => {
   }
   const principal = user.principalId;
 
-  // Clean repo start. The clone runs with per-operation credential
-  // injection (lib/forge): nothing auth-related persists in the container,
-  // so the agent can read files but never the token or remote access.
-  await withForgeCredentials(sandbox, user, async () => {
-    await sandbox.run({
-      command:
-        `rm -rf /workspace/ledger && ` +
-        `git ${gitAuthFlag()} clone ${user.repoUrl} /workspace/ledger`,
-    });
-  });
+  // Clean repo start. The runtime fetches from the forge and hands the commits
+  // over (lib/ledger-repo), so the token never reaches the container.
+  await cloneLedger(sandbox, user);
 
   await sandbox.run({
     command:

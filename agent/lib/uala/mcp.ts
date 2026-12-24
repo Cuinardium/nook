@@ -15,11 +15,14 @@ import { createUalaFetch, describeFailure, type FetchImpl } from "./http.ts";
 import { getValidAccessToken, rejectAccessToken } from "./tokens.ts";
 
 /**
- * How each tool says the user has no such account. Every tool matches only its
- * own message, so any other failure is still an error.
+ * How each tool says the user has no such account, as seen on the real server.
+ * The card tool answers `isError`; the USD account is a normal answer in plain
+ * text. Every tool matches only its own message, so any other failure is still
+ * an error.
  */
 const MISSING_ACCOUNT: Readonly<Record<string, RegExp>> = {
-  get_recent_transactions: /no ten[ée]s caja de ahorro en dólares/iu,
+  get_recent_transactions:
+    /no tiene abierta una caja de ahorro en dólares/iu,
   get_credit_card_transactions: /HTTP 404\b.*no encontró el recurso/isu,
 };
 
@@ -130,6 +133,10 @@ function createSession(
   return { client: new Client({ name: "nook", version: "0.1.0" }), transport };
 }
 
+function isMissingAccount(toolName: string, text: string): boolean {
+  return MISSING_ACCOUNT[toolName]?.test(text.normalize("NFC")) ?? false;
+}
+
 function readToolResult(toolName: string, result: CallToolResult): unknown {
   const text = result.content
     .map((part) => (part.type === "text" ? part.text : ""))
@@ -139,7 +146,7 @@ function readToolResult(toolName: string, result: CallToolResult): unknown {
     throw new UalaToolError(
       toolName,
       status ? Number(status) : null,
-      MISSING_ACCOUNT[toolName]?.test(text.normalize("NFC")) ?? false,
+      isMissingAccount(toolName, text),
     );
   }
   if (result.structuredContent !== undefined) {
@@ -148,6 +155,9 @@ function readToolResult(toolName: string, result: CallToolResult): unknown {
   try {
     return JSON.parse(text) as unknown;
   } catch {
+    if (isMissingAccount(toolName, text)) {
+      throw new UalaToolError(toolName, null, true);
+    }
     // Returning the raw text would look like "no movements" to the poller.
     throw new UalaError(
       `La consulta ${toolName} de Ualá devolvió una respuesta inválida.`,

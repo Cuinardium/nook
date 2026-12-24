@@ -12,6 +12,7 @@ import {
 import { withUalaSession } from "./mcp.ts";
 import {
   compareByDate,
+  localDate,
   movementTime,
   parseMovements,
   type ParsedMovement,
@@ -387,7 +388,7 @@ export function buildUalaCronPrompt(
     ...(movement.attempts ? { reenviado: true } : {}),
     source: ualaSourceLabel(movement.source),
     ualaId: movement.ualaId,
-    date: cleanText(movement.date, 40),
+    date: cleanText(localDate(movement.date), 40),
     amount: movement.amount,
     currency: cleanText(movement.currency, 10),
     direction: cleanText(movement.direction, 40),

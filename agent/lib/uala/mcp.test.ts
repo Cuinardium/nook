@@ -217,7 +217,8 @@ describe("uala mcp session", () => {
   it("recognizes each tool's own message for a missing account", async () => {
     const CARD =
       "La operación falló (HTTP 404): El servicio de movimientos de tarjeta de crédito no encontró el recurso.";
-    const USD = "No tenés caja de ahorro en dólares";
+    const USD =
+      "El usuario no tiene abierta una caja de ahorro en dólares, así que no tiene saldo, datos de cuenta ni movimientos en USD. La puede abrir desde la app de Ualá.";
     await withUalaSession(
       "ana",
       async (callTool) => {
@@ -239,6 +240,21 @@ describe("uala mcp session", () => {
         }
       },
       { fetchImpl },
+    );
+  });
+
+  it("recognizes the missing USD account, which is not an isError", async () => {
+    onCall = answer({
+      content: [
+        {
+          type: "text",
+          text: "El usuario no tiene abierta una caja de ahorro en dólares, así que no tiene saldo, datos de cuenta ni movimientos en USD.",
+        },
+      ],
+    });
+    await assert.rejects(
+      callUalaTool("ana", "get_recent_transactions", {}, { fetchImpl }),
+      (err: unknown) => err instanceof UalaToolError && err.missingAccount,
     );
   });
 
