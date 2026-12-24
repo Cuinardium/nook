@@ -426,7 +426,7 @@ describe("uala windows", () => {
     );
   });
 
-  it("keeps the first window when the retry fails", async () => {
+  it("stores nothing when the wider retry fails, so the next poll retries", async () => {
     await pollArs("retry", bank(50), { limit: 10 });
     const source = await pollArs(
       "retry",
@@ -438,8 +438,10 @@ describe("uala windows", () => {
       },
       { limit: 10 },
     );
-    assert.equal(source.possibleGap, true);
-    assert.equal(source.newTransactions.length, 10);
+    assert.match(source.error ?? "", /límite inválido/);
+    assert.equal(source.newTransactions.length, 0);
+    const retried = await pollArs("retry", bank(75), { limit: 10 });
+    assert.equal(retried.newTransactions.length, 25);
   });
 
   it("does not deliver history that slides into the window", async () => {

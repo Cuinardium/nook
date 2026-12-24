@@ -435,6 +435,21 @@ export function recordFailedDeliveries(
   }
 }
 
+/** The session died before finishing the turn of its latest delivery. */
+export function failLastDelivery(principalId: string, sessionId: string): void {
+  const row = openDb()
+    .prepare(
+      `SELECT delivery_id FROM uala_movements
+       WHERE principal_id = ? AND session_id = ? AND status = 'sent'
+         AND delivery_id IS NOT NULL
+       ORDER BY sent_at DESC LIMIT 1`,
+    )
+    .get(principalId, sessionId);
+  if (row) {
+    recordFailedDeliveries(principalId, [String(row.delivery_id)]);
+  }
+}
+
 /** Schedules the retry of the movements in failed deliveries. */
 export function applyFailedDeliveries(principalId: string, now: Date): void {
   withTransaction(openDb(), (database) => {

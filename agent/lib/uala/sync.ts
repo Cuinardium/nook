@@ -145,16 +145,9 @@ async function closeGap(
   if (!canWiden || limit >= MAX_LIMIT) {
     return unresolved;
   }
-  let wider: ParsedResponse;
-  try {
-    wider = await readSource(callTool, source, MAX_LIMIT);
-  } catch (err) {
-    if (isConnectionError(err)) {
-      throw err;
-    }
-    // The first window is still good; do not lose it over the retry.
-    return unresolved;
-  }
+  // If this fails the whole poll fails, and the next one retries. Storing the
+  // first window instead would hide the gap: later polls would overlap with it.
+  const wider = await readSource(callTool, source, MAX_LIMIT);
   if (wider.rowCount < first.rowCount) {
     return unresolved;
   }

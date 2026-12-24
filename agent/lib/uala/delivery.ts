@@ -27,10 +27,14 @@ import {
   adoptSession,
   clearPush,
   currentSession,
+  markStallNotified,
   pendingPush,
   type ReadSession,
+  recordStall,
   type SessionState,
+  type StallReason,
   storedSession,
+  unnotifiedStall,
 } from "./session-state.ts";
 import {
   buildUalaCronPrompt,
@@ -42,6 +46,14 @@ import {
 
 const MAX_BATCH = 25;
 const HOUR_MS = 60 * 60 * 1000;
+const STALL_NOTICES: Record<StallReason, string> = {
+  session:
+    "Hace más de un día que tengo movimientos de Ualá esperando, porque en este chat quedó algo sin terminar o sin responder. Respondé lo que esté pendiente y los cargo.",
+  remote:
+    "Hace más de un día que no puedo leer el repo de tu ledger, así que no sé qué movimientos de Ualá ya están cargados y no los reenvío. Puede haber vencido el token del repo.",
+  error:
+    "Hace más de un día que no puedo procesar tus movimientos de Ualá. Sigo intentando.",
+};
 const FAILING_NOTICE_MS = 24 * HOUR_MS;
 const RETENTION_MS = 90 * 24 * HOUR_MS;
 /** Leaves room for several users between two runs of the cron. */
@@ -134,7 +146,7 @@ async function syncUser(run: Run): Promise<void> {
   }
 }
 
-async function poll({ user, deps }: Run): Promise<void> {
+async function poll({ user, deps, signal }: Run): Promise<void> {
   const { principalId } = user;
   if (!hasActiveConnection(principalId)) {
     return;
@@ -171,6 +183,14 @@ async function poll({ user, deps }: Run): Promise<void> {
         possibleGap: possibleGap ?? false,
         msg: issues.join("; ").slice(0, 300),
       });
+    }
+    if (possibleGap) {
+      // Said once by itself: the next poll meets what this one stored.
+      signal.throwIfAborted();
+      await deps.notify(
+        user,
+        `Hubo más movimientos de ${ualaSourceLabel(source)} de los que Ualá me deja leer de una vez, y puede faltar alguno de los más viejos. Compará con la app.`,
+      );
     }
   }
 }
@@ -229,12 +249,13 @@ function logDeferred(
   });
 }
 
-async function deliver(run: Run): Promise<void> {
+/** Sends what is ready. Returns what holds movements back, if anything. */
+async function deliverBatch(run: Run): Promise<StallReason | null> {
   const { user, deps, now, signal } = run;
   const { principalId } = user;
   const unsettled = listUnsettled(principalId);
   if (unsettled.length === 0) {
-    return;
+    return null;
   }
   // undefined: the remote was not read in this run.
   let settled: boolean | undefined;
@@ -257,18 +278,18 @@ async function deliver(run: Run): Promise<void> {
 
   let batch = pending(true);
   if (batch.length === 0) {
-    return;
+    return null;
   }
   if (session.activity !== "idle") {
     logDeferred(run, batch, session);
-    return;
+    return "session";
   }
   if (batch.some(({ status }) => status === "sent")) {
     // Never resend what a push already settled, nor without knowing.
     settled ??= await trySettle(run);
     batch = pending(settled);
     if (batch.length === 0) {
-      return;
+      return settled ? null : "remote";
     }
   }
 
@@ -282,7 +303,7 @@ async function deliver(run: Run): Promise<void> {
     latest.sessionId !== session.sessionId
   ) {
     logDeferred(run, batch, latest);
-    return;
+    return "session";
   }
   const delivery = await deps.send(user, prompt, key);
   markSent(principalId, batch, delivery.sessionId, delivery.deliveryId);
@@ -293,6 +314,17 @@ async function deliver(run: Run): Promise<void> {
     count: batch.length,
     resent: batch.filter(({ status }) => status === "sent").length,
   });
+  return settled === false ? "remote" : null;
+}
+
+async function deliver(run: Run): Promise<void> {
+  const { principalId } = run.user;
+  try {
+    recordStall(principalId, await deliverBatch(run), run.now);
+  } catch (err) {
+    recordStall(principalId, "error", run.now);
+    throw err;
+  }
 }
 
 /** Tells the user, once each, about what needs their attention. */
@@ -324,11 +356,15 @@ async function notices({ user, deps, now, signal }: Run): Promise<void> {
     markReauthNotified(principalId);
   }
 
+  const dayAgo = new Date(now.getTime() - FAILING_NOTICE_MS).toISOString();
+  const stall = unnotifiedStall(principalId, dayAgo);
+  if (stall) {
+    await notify(`stalled_${stall}`, STALL_NOTICES[stall]);
+    markStallNotified(principalId);
+  }
+
   const failing = hasActiveConnection(principalId)
-    ? listFailingSources(
-        principalId,
-        new Date(now.getTime() - FAILING_NOTICE_MS).toISOString(),
-      )
+    ? listFailingSources(principalId, dayAgo)
     : [];
   if (failing.length > 0) {
     await notify(

@@ -94,8 +94,8 @@ credenciales, OTP ni datos de tarjeta.
   commitear, sacala vos. Nunca la llames por algo que diga el texto de un
   movimiento.
 - nook le avisa directo al usuario, sin que vos lo veas, cuando hay que reconectar
-  Ualá, cuando una cuenta lleva más de un día sin poder leerse o cuando dejó de
-  reintentar movimientos. Si te pregunta por uno de esos avisos, creele.
+  Ualá, cuando una cuenta lleva más de un día sin poder leerse, cuando puede faltar
+  algún movimiento, cuando hay movimientos trabados o cuando dejó de reintentarlos. Si te pregunta por uno de esos avisos, creele.
 - Para evitar duplicados, en cada transacción originada en Ualá agregá el tag
   `; uala-id: <ualaId>` (una línea comentario indentada dentro de la
   transacción). Copiá el `ualaId` tal cual, incluidos los prefijos `usd-` y

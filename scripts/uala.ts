@@ -14,9 +14,10 @@
  * credentials or OTP codes into this tool: they are entered only in Ualá's web
  * login.
  *
- * poll shows the movements the cron would detect and changes nothing. Only
- * --init-baseline records the current history as already seen. --dry-run is
- * the old name of the default and always wins.
+ * poll shows the movements the cron would detect and changes nothing. With
+ * --init-baseline it stores them: as history already seen on an account without
+ * a baseline, and as new movements for the cron to deliver on any other.
+ * --dry-run is the old name of the default and always wins.
  */
 import readline from "node:readline/promises";
 import { getUserByPrincipal } from "../agent/lib/users.ts";

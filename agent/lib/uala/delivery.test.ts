@@ -167,7 +167,14 @@ class World {
         this.notices.push({ user: principalId, text });
       },
       async *readSession(sessionId, startIndex) {
-        yield* world.sessions.get(sessionId)?.events.slice(startIndex) ?? [];
+        const session = world.sessions.get(sessionId);
+        if (!session) {
+          // What eve does for a wiped session.
+          throw Object.assign(new Error("no existe"), {
+            name: "WorkflowRunNotFoundError",
+          });
+        }
+        yield* session.events.slice(startIndex);
       },
       remoteUalaIds: async () => {
         this.remoteReads += 1;
@@ -433,7 +440,95 @@ describe("resend", () => {
   });
 });
 
+describe("a session that dies with our message", () => {
+  for (const how of ["ends", "disappears"]) {
+    it(`counts as a failure when it ${how}`, async () => {
+      detect("ana", "m1");
+      for (let i = 1; i <= 12; i += 1) {
+        const before = world.sent.length;
+        world.sessionId = `s${i}`;
+        await world.run();
+        if (world.sent.length > before) {
+          const session = world.open(`s${i}`);
+          session.startTurn("t1", `d${world.sent.length}`).record("ana");
+          if (how === "ends") {
+            session.add("session.ended", { outcome: "failed" });
+          } else {
+            world.sessions.clear();
+          }
+        }
+        world.now = new Date(world.now.getTime() + 33 * HOUR);
+      }
+      assert.equal(world.sent.length, store.MAX_FAILURES);
+      assert.equal(world.notices.length, 1);
+    });
+  }
+});
+
 describe("notices", () => {
+  /** Runs now, and twice a day later. */
+  async function runForADay(): Promise<void> {
+    await world.run();
+    assert.equal(world.notices.length, 0);
+    world.now = new Date(Date.now() + 25 * HOUR);
+    await world.run();
+    await world.run();
+  }
+
+  it("says once that an unanswered approval holds movements back", async () => {
+    detect("ana", "m1");
+    const session = world.open("s1").startTurn("t1", "x").ask("t1");
+    session.record("ana");
+    await runForADay();
+    assert.equal(world.sent.length, 0);
+    assert.equal(world.notices.length, 1);
+    assert.match(world.notices[0]?.text ?? "", /sin responder/);
+  });
+
+  it("says once that the ledger remote cannot be read", async () => {
+    detect("ana", "m1");
+    world.open("s1").record("ana");
+    await world.run();
+    world.sessions.clear();
+    world.remote = new Error("401");
+    await runForADay();
+    assert.equal(world.sent.length, 1);
+    assert.equal(world.notices.length, 1);
+    assert.match(world.notices[0]?.text ?? "", /token del repo/);
+  });
+
+  it("says once that delivery keeps failing, and forgets it after", async () => {
+    detect("ana", "m1");
+    world.overrides.send = async () => {
+      throw new Error("no");
+    };
+    await runForADay();
+    assert.equal(world.notices.length, 1);
+    world.overrides = {};
+    await world.run();
+    assert.equal(world.sent.length, 1);
+    assert.equal(state.unnotifiedStall("ana", "9999"), null);
+  });
+
+  it("warns about movements that Ualá no longer shows", async () => {
+    world.overrides.poll = async (principalId) => ({
+      principalId,
+      sources: [
+        {
+          source: "checking:ARS",
+          initialized: true,
+          fetched: 0,
+          newTransactions: [],
+          issues: [],
+          possibleGap: true,
+        },
+      ],
+      newTransactions: [],
+    });
+    await world.run();
+    assert.match(world.notices[0]?.text ?? "", /puede faltar alguno/);
+  });
+
   function expireGrant(): void {
     const info = connections.getConnectionInfo("ana");
     assert.ok(info);

@@ -50,7 +50,9 @@ docker compose exec nook node scripts/uala.ts revoke --principal cuini
   `--port` (8787), útil si el navegador corre en la misma máquina.
 - `status` muestra la conexión, el vencimiento y la última consulta por cuenta.
 - `poll` muestra lo que detectaría el cron y no cambia nada. Con
-  `--init-baseline` marca el historial actual como ya visto.
+  `--init-baseline` lo guarda: en una cuenta sin inicializar marca el historial
+  como ya visto; en las demás deja los movimientos nuevos listos para que el cron
+  los mande.
 - `revoke` revoca el acceso y borra las credenciales locales. Si Ualá no
   responde, avisa: en ese caso terminá de desvincular nook desde la app.
 - `scripts/users.ts remove` también revoca Ualá, así que necesita red y
@@ -73,8 +75,9 @@ asientos **sin commitear**, cada uno con el tag `; uala-id: <id>`.
   (`uala_discard`, con aprobación). Si un deploy borra la sesión o el turno
   falla, se reenvía después de revisar el remoto.
 - **Avisa cuando se traba**, una sola vez: tras 5 turnos fallidos deja de
-  insistir con esos movimientos, y también avisa si hay que reconectar o si una
-  cuenta lleva más de 24 horas sin poder leerse.
+  insistir con esos movimientos. También avisa si hay que reconectar, si pudo
+  quedar un hueco, o si pasan más de 24 horas sin poder leer una cuenta o entregar
+  lo pendiente (por ejemplo, por una aprobación sin responder).
 - Los datos de movimientos cerrados se borran a los 90 días.
 
 En desarrollo se puede disparar a mano:

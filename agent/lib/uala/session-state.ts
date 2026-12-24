@@ -10,7 +10,7 @@ import {
 } from "eve/events";
 import type { SessionStreamEvent } from "eve/client";
 import { openNookDb } from "../db.ts";
-import { recordFailedDeliveries } from "./movement-store.ts";
+import { failLastDelivery, recordFailedDeliveries } from "./movement-store.ts";
 
 /**
  * What each user's Telegram session is doing, stored in nook.db by
@@ -22,7 +22,8 @@ import { recordFailedDeliveries } from "./movement-store.ts";
  * crash. Neither age nor a process restart proves anything, because eve
  * resumes sessions, open approvals included. What does is the session's own
  * recorded stream, so `currentSession` checks against it:
- * - no stream, or one with `session.ended`: the session is gone;
+ * - no stream (eve throws, see `isGone`), or one with `session.ended`: the
+ *   session is gone;
  * - otherwise a stored "busy" stands only if the whole stream agrees.
  */
 export type SessionActivity = "idle" | "active" | "paused";
@@ -60,7 +61,10 @@ function openDb(): DatabaseSync {
         activity     TEXT NOT NULL,
         waiting_on   TEXT,
         pushed_at    TEXT,
-        version      INTEGER NOT NULL DEFAULT 0
+        version      INTEGER NOT NULL DEFAULT 0,
+        stall_reason      TEXT,
+        stalled_since     TEXT,
+        stall_notified_at TEXT
       )
     `);
     db = opened;
@@ -200,6 +204,60 @@ export function clearPush(principalId: string, pushedAt: string): void {
     .run(principalId, pushedAt);
 }
 
+/** Why movements that are ready to go cannot be delivered. */
+export type StallReason = "session" | "remote" | "error";
+
+/** Notes how a delivery run ended. The clock starts at the first bad one. */
+export function recordStall(
+  principalId: string,
+  reason: StallReason | null,
+  now: Date,
+): void {
+  if (reason === null) {
+    openDb()
+      .prepare(
+        `UPDATE nook_sessions
+         SET stall_reason = NULL, stalled_since = NULL, stall_notified_at = NULL
+         WHERE principal_id = ?`,
+      )
+      .run(principalId);
+    return;
+  }
+  openDb()
+    .prepare(
+      `INSERT INTO nook_sessions
+         (principal_id, activity, stall_reason, stalled_since)
+       VALUES (?, 'idle', ?, ?)
+       ON CONFLICT (principal_id) DO UPDATE SET
+         stall_reason = excluded.stall_reason,
+         stalled_since = COALESCE(stalled_since, excluded.stalled_since)`,
+    )
+    .run(principalId, reason, now.toISOString());
+}
+
+/** The reason of a stall older than `before` (ISO) nobody was told of. */
+export function unnotifiedStall(
+  principalId: string,
+  before: string,
+): StallReason | null {
+  const row = openDb()
+    .prepare(
+      `SELECT stall_reason FROM nook_sessions
+       WHERE principal_id = ? AND stalled_since < ?
+         AND stall_notified_at IS NULL`,
+    )
+    .get(principalId, before);
+  return row ? (row.stall_reason as StallReason) : null;
+}
+
+export function markStallNotified(principalId: string): void {
+  openDb()
+    .prepare(
+      "UPDATE nook_sessions SET stall_notified_at = ? WHERE principal_id = ?",
+    )
+    .run(new Date().toISOString(), principalId);
+}
+
 /** The stored state, unchecked. Cheap enough to read right before a send. */
 export function storedSession(principalId: string): SessionState {
   const row = openDb()
@@ -223,6 +281,17 @@ function versionOf(principalId: string): number {
 }
 
 /**
+ * How eve's `stream()` reports a session it no longer has: wiped, or ended and
+ * expired. Any other error says nothing about the session.
+ */
+function isGone(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "WorkflowRunNotFoundError" || err.name === "RunExpiredError")
+  );
+}
+
+/**
  * The stored state, corrected against the session's stream. Throws when the
  * stream cannot be read: not knowing is not the same as idle.
  */
@@ -240,15 +309,39 @@ export async function currentSession(
   // The last line is enough to know that an idle session is still there.
   const events: SessionStreamEvent[] = [];
   const from = stored.activity === "idle" ? -1 : 0;
-  for await (const event of readSession(sessionId, from, signal)) {
-    events.push(event);
+  let gone = false;
+  try {
+    for await (const event of readSession(sessionId, from, signal)) {
+      events.push(event);
+    }
+    gone =
+      events.length === 0 ||
+      events.some((event) => event.type === "session.ended");
+  } catch (err) {
+    if (!isGone(err)) {
+      throw err;
+    }
+    events.length = 0;
+    gone = true;
   }
   // An aborted read ends early without an error.
   signal.throwIfAborted();
-  if (
-    events.length === 0 ||
-    events.some((event) => event.type === "session.ended")
-  ) {
+  if (gone) {
+    // No hook runs when a session dies in the middle of a turn. If our message
+    // caused it, it has to count, or it would be resent on every run.
+    let unfinished = stored.activity === "active";
+    if (events.length > 0 && stored.activity !== "idle") {
+      // Without the ending, which closes the turn it interrupted.
+      const view = foldEvents(
+        emptySessionView(),
+        events.filter((event) => event.type !== "session.ended"),
+      );
+      recordFailedTurns(sessionId, view);
+      unfinished = Boolean(activeTurn(view));
+    }
+    if (unfinished) {
+      failLastDelivery(principalId, sessionId);
+    }
     forgetSession(sessionId);
   } else if (stored.activity !== "idle") {
     const view = foldEvents(emptySessionView(), events);
