@@ -10,10 +10,63 @@ Nook is a personal bookkeeping assistant on Telegram, built with the [eve](https
 - **Approval flow**: the assistant drafts the full transaction in chat first and commits locally with git; `push` (`agent/tools/push.ts`) is gated by `approval: { request: always(), prompt }` and rebases + pushes via the user's forge token. `pull` (`agent/tools/pull.ts`) fetches + rebases without pushing. Both verify `origin` still points at the user's repo before touching the network.
 - **Prices**: `update_prices` (`agent/tools/update_prices.ts`) refreshes commodity prices before valuing positions in ARS.
 - **Attachments**: Telegram photos, screenshots and PDFs up to 10 MB are accepted and read natively by the model (verified against OpenCode Go for JPEG and PDF, including scanned ones). They cover receipts and multi-row extracts such as homebanking movements or broker (ALyC) operations; each movement becomes its own hledger entry.
+- **Ualá (MCP)**: conexión MCP de solo lectura por usuario (`agent/connections/uala.ts`) con alta manual por CLI (`scripts/uala.ts`), tokens cifrados en `nook.db` y refresco automático. Un schedule cada 15 minutos (`agent/schedules/uala-sync.ts`) detecta movimientos nuevos de caja de ahorro ARS/USD y tarjeta, y le pide al agente que proponga los asientos sin commitear.
 - **Hooks**: `agent/hooks/audit.ts` writes the activity trail to stdout; `agent/hooks/owner.ts` captures the session owner.
 - **Skill**: `agent/skills/hledger-entry` holds the journal-writing conventions.
 - **Users**: allowlisted principals map Telegram IDs to ledger repos (`NOOK_USERS`), managed with `node scripts/users.ts list|add|remove`.
 - **Identity**: the eve principal is eve's own Telegram identity (`telegram:<userId>`, from `defaultTelegramAuth`), the same one eve gives approval-button presses. The registry user (`cuini`, …) is resolved from it in `agent/lib/caller.ts`; it is never stamped over the principal, because a person whose text and buttons are two principals deadlocks on a pending approval. Audit rows still log `principalId` as the registry user.
+
+## Ualá (MCP)
+
+La integración con Ualá es de **solo lectura** y se autoriza una vez por usuario,
+fuera de Telegram. Requiere `NOOK_TOKEN_KEY` (32 bytes en base64, base64url o
+hex) para cifrar los tokens en `nook.db`:
+
+```sh
+openssl rand -base64 32   # valor para NOOK_TOKEN_KEY en el .env del host
+```
+
+Alta para un usuario ya registrado en nook (usar el mismo `NOOK_DB_PATH` del
+servidor):
+
+```sh
+NOOK_DB_PATH=/data/nook.db NOOK_TOKEN_KEY=... \
+  node scripts/uala.ts authorize --principal cuini --manual
+```
+
+`--manual` imprime la URL de Ualá: abrila en cualquier navegador, iniciá sesión
+con email/contraseña/OTP (esos datos van solo en la página de Ualá), aprobá la
+conexión desde la app si lo pide, y cuando el navegador redirija a
+`http://127.0.0.1:.../callback` (aunque no cargue) pegá la URL completa de la
+barra de direcciones en la terminal. Sin `--manual` el CLI levanta un callback
+local en `--port` (8787 por defecto), útil si el navegador corre en la misma
+máquina o si se publica el puerto con `tailscale serve`.
+
+Comandos útiles:
+
+```sh
+node scripts/uala.ts status --principal cuini   # estado, vencimiento y sync
+node scripts/uala.ts poll --principal cuini     # detecta nuevos sin marcarlos vistos
+node scripts/uala.ts revoke --principal cuini   # revoca y borra los tokens locales
+```
+
+Si el refresh falla o la conexión se revoca desde la app, la conexión queda
+marcada para reconectar y la próxima consulta pide correr `authorize` de nuevo.
+El schedule `agent/schedules/uala-sync.ts` corre cada 15 minutos con `eve start`:
+el primer poll de cada fuente guarda una línea base sin notificar; los
+movimientos nuevos (caja de ahorro ARS/USD y tarjeta de crédito) se mandan al
+chat privado del dueño para que nook escriba las entradas en el journal **sin
+commitear**. En cada transacción originada en Ualá se agrega el tag
+`; uala-id: <id>` para evitar duplicados.
+
+También se puede disparar el schedule en desarrollo:
+
+```sh
+curl -X POST http://localhost:2000/eve/v1/dev/schedules/uala-sync
+```
+
+Los estados y tokens viven en `nook.db`, por lo que sobreviven a los deploys
+que borran sesiones; no se guardan en el sandbox ni se loguean.
 
 ## Logs
 

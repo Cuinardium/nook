@@ -9,8 +9,13 @@ import type { SessionAuthContext } from "eve/context";
 const dir = mkdtempSync(join(tmpdir(), "nook-caller-"));
 process.env.NOOK_DB_PATH = join(dir, "nook.db");
 const { addUser } = await import("./users.ts");
-const { nookUserOf, registryLabelOf, resolveToolUser, telegramUserIdOf } =
-  await import("./caller.ts");
+const {
+  nookUserOf,
+  registryLabelOf,
+  resolveToolUser,
+  telegramAuthForUser,
+  telegramUserIdOf,
+} = await import("./caller.ts");
 
 after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -72,6 +77,12 @@ describe("nookUserOf", () => {
 
   it("returns null for an unregistered Telegram user", () => {
     assert.equal(nookUserOf(telegramAuth("1")), null);
+  });
+
+  it("builds the same private-chat identity for proactive sends", () => {
+    const auth = telegramAuthForUser("1001");
+    assert.equal(telegramUserIdOf(auth), "1001");
+    assert.equal(nookUserOf(auth)?.principalId, "ana");
   });
 });
 

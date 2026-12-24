@@ -84,3 +84,24 @@ export function nookUserOf(
   const telegramUserId = telegramUserIdOf(auth);
   return telegramUserId ? getUserByTelegramId(telegramUserId) : null;
 }
+
+/**
+ * The same private-chat Telegram identity defaultTelegramAuth builds for a
+ * message, reconstructed for proactive sends started by a schedule. Tools,
+ * hooks and the sandbox resolve the user through telegramUserIdOf().
+ */
+export function telegramAuthForUser(
+  telegramUserId: string,
+): SessionAuthContext {
+  return {
+    attributes: {
+      chat_id: telegramUserId,
+      chat_type: "private",
+      user_id: telegramUserId,
+    },
+    authenticator: "telegram-webhook",
+    issuer: "telegram",
+    principalId: `telegram:${telegramUserId}`,
+    principalType: "user",
+  };
+}
