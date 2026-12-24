@@ -14,7 +14,7 @@ const { addUser, getUserByPrincipal, removeUser, removeUserWithBankData } =
 const { getConnection, hasActiveConnection, saveConnection } = await import(
   "./uala/connection-store.ts"
 );
-const { getSeenKeys, initializeSource, listSyncStates } = await import(
+const { getKnownKeys, listSyncStates, recordPoll } = await import(
   "./uala/movement-store.ts"
 );
 
@@ -40,13 +40,27 @@ function connectBank(principalId: string): void {
     scope: "read",
     expiresAt: Date.now() + 60_000,
   });
-  initializeSource(principalId, "ars", ["tx-1"]);
+  recordPoll(principalId, "checking:ARS", [
+    {
+      source: "checking:ARS",
+      key: "tx-1",
+      ualaId: "tx-1",
+      date: "2026-12-24",
+      amount: "100",
+      currency: "ARS",
+      direction: "DEBIT",
+      state: "PROCESSED",
+      type: null,
+      title: null,
+      detail: null,
+    },
+  ]);
 }
 
 function assertNoBankData(principalId: string): void {
   assert.equal(hasActiveConnection(principalId), false);
   assert.deepEqual(listSyncStates(principalId), []);
-  assert.equal(getSeenKeys(principalId, "ars").size, 0);
+  assert.equal(getKnownKeys(principalId, "checking:ARS").size, 0);
 }
 
 const noConnection = async () => ({
