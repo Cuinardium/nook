@@ -704,3 +704,38 @@ describe("uala cron prompt", () => {
     );
   });
 });
+
+describe("uala real row", () => {
+  it("reads the fields Ualá sends and dates them in local time", async () => {
+    // Shape captured from the real server; the values are made up.
+    const real = {
+      amount: 1250.5,
+      currency: "ARS",
+      date: "2099-12-25T01:30:00.000Z",
+      operation_type: "debit",
+      status: "PROCESSED",
+      subtitle: "Transferencia enviada",
+      title: "Juana Pérez",
+      transaction_id: "a1b2c3d4-0000-4000-8000-000000000001",
+      type: "CASH_OUT_CBU",
+    };
+    let rows: unknown[] = [];
+    const callTool: UalaToolCaller = async (_toolName, args) => ({
+      transactions: args?.currency === "ARS" ? rows : [],
+    });
+    await detectNewUalaTransactions("real", { callTool });
+    rows = [real];
+    const { newTransactions } = await detectNewUalaTransactions("real", {
+      callTool,
+    });
+    assert.equal(newTransactions.length, 1);
+    const [movement] = newTransactions;
+    assert.equal(movement?.ualaId, real.transaction_id);
+    assert.equal(movement?.amount, "1250.5");
+    assert.equal(movement?.direction, "DEBIT");
+    assert.equal(movement?.detail, "Transferencia enviada");
+    const prompt = buildUalaCronPrompt(newTransactions);
+    // 01:30 UTC is still the previous evening in Buenos Aires.
+    assert.match(prompt, /"date": "2099-12-24 22:30"/);
+  });
+});
