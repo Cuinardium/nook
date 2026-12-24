@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import { openNookDb } from "../db.ts";
-import { decryptToken, encryptToken } from "./crypto.ts";
+import { openNookDb, withTransaction } from "../db.ts";
+import { decryptToken, encryptToken, tokenContext } from "./crypto.ts";
 
 /** Ualá OAuth clients and per-user connections, stored in nook.db. */
 
@@ -8,23 +8,29 @@ export type UalaOAuthClientRecord = {
   clientId: string;
   redirectUri: string;
   clientSecret: string | null;
-  registration: Record<string, unknown>;
-  createdAt: string;
 };
 
-export type UalaConnectionRecord = {
+/** What can be read about a connection without NOOK_TOKEN_KEY. */
+export type UalaConnectionInfo = {
   principalId: string;
   clientId: string;
   redirectUri: string;
-  accessToken: string;
-  refreshToken: string;
-  tokenType: string;
   scope: string;
   expiresAt: number;
   connectedAt: string;
   updatedAt: string;
   reauthRequiredAt: string | null;
   lastError: string | null;
+  /**
+   * Changes every time tokens are written. A slow refresh passes it back so it
+   * cannot overwrite, or mark as dead, a grant that replaced the one it used.
+   */
+  grantVersion: string;
+};
+
+export type UalaConnectionRecord = UalaConnectionInfo & {
+  accessToken: string;
+  refreshToken: string;
 };
 
 let db: DatabaseSync | undefined;
@@ -56,72 +62,120 @@ function openDb(): DatabaseSync {
       connected_at       TEXT NOT NULL,
       updated_at         TEXT NOT NULL,
       reauth_required_at TEXT,
-      last_error         TEXT
+      last_error         TEXT,
+      reauth_notified_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS uala_refresh_leases (
+      principal_id TEXT PRIMARY KEY,
+      owner        TEXT NOT NULL,
+      expires_at   INTEGER NOT NULL
     );
   `);
+  addReauthNotifiedColumn(opened);
   db = opened;
   return opened;
+}
+
+/** Databases created before the column existed get it here. */
+function addReauthNotifiedColumn(database: DatabaseSync): void {
+  const isMissing = () =>
+    !database
+      .prepare("PRAGMA table_info(uala_connections)")
+      .all()
+      .some((column) => column.name === "reauth_notified_at");
+  if (!isMissing()) {
+    return;
+  }
+  // Checked again under the write lock: the CLI and the server may both be
+  // opening the database for the first time after an upgrade.
+  withTransaction(database, () => {
+    if (isMissing()) {
+      database.exec(
+        "ALTER TABLE uala_connections ADD COLUMN reauth_notified_at TEXT",
+      );
+    }
+  });
 }
 
 function nowIso(): string {
   return new Date().toISOString();
 }
 
-export function saveOAuthClient(input: {
-  clientId: string;
-  redirectUri: string;
-  clientSecret?: string | null;
-  registration: Record<string, unknown>;
-}): void {
-  const registration = { ...input.registration };
-  delete registration.client_secret;
-  const secret = input.clientSecret
-    ? encryptToken(input.clientSecret)
-    : null;
+/**
+ * Stores a registered client. Of the registration response only the scope
+ * nook asked for is kept: the rest is unused and may contain secrets.
+ */
+export function saveOAuthClient(
+  input: UalaOAuthClientRecord & { scope: string },
+): void {
   openDb()
     .prepare(
-      `INSERT INTO uala_oauth_clients
+      `INSERT OR REPLACE INTO uala_oauth_clients
          (client_id, redirect_uri, client_secret, registration_json, created_at)
        VALUES (?, ?, ?, ?, ?)`,
     )
     .run(
       input.clientId,
       input.redirectUri,
-      secret,
-      JSON.stringify(registration),
+      input.clientSecret
+        ? encryptToken(
+            input.clientSecret,
+            tokenContext(input.clientId, "client_secret"),
+          )
+        : null,
+      JSON.stringify({ scope: input.scope }),
       nowIso(),
     );
 }
 
 function rowToClient(row: Record<string, unknown>): UalaOAuthClientRecord {
-  const storedSecret =
-    typeof row.client_secret === "string" && row.client_secret.length > 0
-      ? row.client_secret
-      : null;
+  const clientId = String(row.client_id);
   return {
-    clientId: String(row.client_id),
+    clientId,
     redirectUri: String(row.redirect_uri),
-    clientSecret: storedSecret ? decryptToken(storedSecret) : null,
-    registration: JSON.parse(String(row.registration_json)) as Record<
-      string,
-      unknown
-    >,
-    createdAt: String(row.created_at),
+    clientSecret: row.client_secret
+      ? decryptToken(
+          String(row.client_secret),
+          tokenContext(clientId, "client_secret"),
+        )
+      : null,
   };
 }
 
-export function getOAuthClientByRedirectUri(
+/**
+ * Latest client registered for this redirect URI with exactly this scope. One
+ * registered with other scopes, or with a secret that can no longer be
+ * decrypted, is skipped so that a new one gets registered.
+ */
+export function findOAuthClient(
   redirectUri: string,
+  scope: string,
 ): UalaOAuthClientRecord | null {
-  const row = openDb()
+  const rows = openDb()
     .prepare(
       `SELECT * FROM uala_oauth_clients
        WHERE redirect_uri = ?
-       ORDER BY created_at DESC
-       LIMIT 1`,
+       ORDER BY created_at DESC, rowid DESC`,
     )
-    .get(redirectUri);
-  return row ? rowToClient(row as Record<string, unknown>) : null;
+    .all(redirectUri);
+  for (const row of rows) {
+    try {
+      const registration = JSON.parse(String(row.registration_json)) as {
+        scope?: unknown;
+      };
+      if (sameScope(registration.scope, scope)) {
+        return rowToClient(row);
+      }
+    } catch {
+      // Unreadable client: keep looking.
+    }
+  }
+  return null;
+}
+
+function sameScope(stored: unknown, wanted: string): boolean {
+  const normalize = (scope: string) => scope.split(/\s+/u).sort().join(" ");
+  return typeof stored === "string" && normalize(stored) === normalize(wanted);
 }
 
 export function getOAuthClientById(
@@ -130,7 +184,13 @@ export function getOAuthClientById(
   const row = openDb()
     .prepare("SELECT * FROM uala_oauth_clients WHERE client_id = ?")
     .get(clientId);
-  return row ? rowToClient(row as Record<string, unknown>) : null;
+  return row ? rowToClient(row) : null;
+}
+
+export function deleteOAuthClient(clientId: string): void {
+  openDb()
+    .prepare("DELETE FROM uala_oauth_clients WHERE client_id = ?")
+    .run(clientId);
 }
 
 export function saveConnection(input: {
@@ -139,7 +199,6 @@ export function saveConnection(input: {
   redirectUri: string;
   accessToken: string;
   refreshToken: string;
-  tokenType: string;
   scope: string;
   expiresAt: number;
 }): void {
@@ -149,8 +208,8 @@ export function saveConnection(input: {
       `INSERT INTO uala_connections
          (principal_id, client_id, redirect_uri, access_token, refresh_token,
           token_type, scope, expires_at, connected_at, updated_at,
-          reauth_required_at, last_error)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+          reauth_required_at, last_error, reauth_notified_at)
+       VALUES (?, ?, ?, ?, ?, 'Bearer', ?, ?, ?, ?, NULL, NULL, NULL)
        ON CONFLICT(principal_id) DO UPDATE SET
          client_id = excluded.client_id,
          redirect_uri = excluded.redirect_uri,
@@ -162,15 +221,14 @@ export function saveConnection(input: {
          connected_at = excluded.connected_at,
          updated_at = excluded.updated_at,
          reauth_required_at = NULL,
-         last_error = NULL`,
+         last_error = NULL,
+         reauth_notified_at = NULL`,
     )
     .run(
       input.principalId,
       input.clientId,
       input.redirectUri,
-      encryptToken(input.accessToken),
-      encryptToken(input.refreshToken),
-      input.tokenType,
+      ...encryptPair(input.principalId, input),
       input.scope,
       input.expiresAt,
       now,
@@ -178,14 +236,32 @@ export function saveConnection(input: {
     );
 }
 
-function rowToConnection(row: Record<string, unknown>): UalaConnectionRecord {
+function encryptPair(
+  principalId: string,
+  tokens: { accessToken: string; refreshToken: string },
+): [string, string] {
+  return [
+    encryptToken(tokens.accessToken, tokenContext(principalId, "access_token")),
+    encryptToken(
+      tokens.refreshToken,
+      tokenContext(principalId, "refresh_token"),
+    ),
+  ];
+}
+
+function selectConnection(
+  principalId: string,
+): Record<string, unknown> | undefined {
+  return openDb()
+    .prepare("SELECT * FROM uala_connections WHERE principal_id = ?")
+    .get(principalId);
+}
+
+function rowToInfo(row: Record<string, unknown>): UalaConnectionInfo {
   return {
     principalId: String(row.principal_id),
     clientId: String(row.client_id),
     redirectUri: String(row.redirect_uri),
-    accessToken: decryptToken(String(row.access_token)),
-    refreshToken: decryptToken(String(row.refresh_token)),
-    tokenType: String(row.token_type),
     scope: String(row.scope),
     expiresAt: Number(row.expires_at),
     connectedAt: String(row.connected_at),
@@ -195,16 +271,35 @@ function rowToConnection(row: Record<string, unknown>): UalaConnectionRecord {
         ? row.reauth_required_at
         : null,
     lastError: typeof row.last_error === "string" ? row.last_error : null,
+    grantVersion: String(row.refresh_token),
   };
 }
 
+export function getConnectionInfo(
+  principalId: string,
+): UalaConnectionInfo | null {
+  const row = selectConnection(principalId);
+  return row ? rowToInfo(row) : null;
+}
+
+/** Throws when NOOK_TOKEN_KEY is missing or is not the one used to encrypt. */
 export function getConnection(
   principalId: string,
 ): UalaConnectionRecord | null {
-  const row = openDb()
-    .prepare("SELECT * FROM uala_connections WHERE principal_id = ?")
-    .get(principalId);
-  return row ? rowToConnection(row as Record<string, unknown>) : null;
+  const row = selectConnection(principalId);
+  return row
+    ? {
+        ...rowToInfo(row),
+        accessToken: decryptToken(
+          String(row.access_token),
+          tokenContext(principalId, "access_token"),
+        ),
+        refreshToken: decryptToken(
+          String(row.refresh_token),
+          tokenContext(principalId, "refresh_token"),
+        ),
+      }
+    : null;
 }
 
 export function hasActiveConnection(principalId: string): boolean {
@@ -217,63 +312,81 @@ export function hasActiveConnection(principalId: string): boolean {
   return Boolean(row);
 }
 
-export function listActiveConnectionPrincipals(): string[] {
-  return openDb()
-    .prepare(
-      `SELECT principal_id FROM uala_connections
-       WHERE reauth_required_at IS NULL
-       ORDER BY principal_id`,
-    )
-    .all()
-    .map((row) => String((row as Record<string, unknown>).principal_id));
-}
-
+/** Saves refreshed tokens. False when the grant was replaced or removed. */
 export function updateConnectionTokens(
   principalId: string,
+  grantVersion: string,
   input: {
     accessToken: string;
     refreshToken: string;
     expiresAt: number;
-    scope?: string;
+    scope: string;
   },
-): void {
-  const now = nowIso();
-  openDb()
+): boolean {
+  const { changes } = openDb()
     .prepare(
       `UPDATE uala_connections
        SET access_token = ?, refresh_token = ?, expires_at = ?,
-           scope = COALESCE(?, scope), updated_at = ?,
-           reauth_required_at = NULL, last_error = NULL
-       WHERE principal_id = ?`,
+           scope = ?, updated_at = ?,
+           reauth_required_at = NULL, last_error = NULL,
+           reauth_notified_at = NULL
+       WHERE principal_id = ? AND refresh_token = ?`,
     )
     .run(
-      encryptToken(input.accessToken),
-      encryptToken(input.refreshToken),
+      ...encryptPair(principalId, input),
       input.expiresAt,
-      input.scope ?? null,
-      now,
+      input.scope,
+      nowIso(),
       principalId,
+      grantVersion,
     );
+  return changes > 0;
 }
 
+/** Marks a dead grant. False when it was already replaced or removed. */
 export function markConnectionReauth(
   principalId: string,
-  errorMessage: string,
-): void {
+  reason: string,
+  grantVersion: string,
+): boolean {
   const now = nowIso();
-  openDb()
+  const { changes } = openDb()
     .prepare(
       `UPDATE uala_connections
        SET reauth_required_at = COALESCE(reauth_required_at, ?),
            updated_at = ?, last_error = ?
-       WHERE principal_id = ?`,
+       WHERE principal_id = ? AND refresh_token = ?`,
     )
-    .run(now, now, errorMessage.slice(0, 500), principalId);
+    .run(now, now, reason, principalId, grantVersion);
+  return changes > 0;
 }
 
+/** Users who must reconnect and have not been told yet. */
+export function listReauthPending(): string[] {
+  return openDb()
+    .prepare(
+      `SELECT principal_id FROM uala_connections
+       WHERE reauth_required_at IS NOT NULL AND reauth_notified_at IS NULL
+       ORDER BY principal_id`,
+    )
+    .all()
+    .map((row) => String(row.principal_id));
+}
+
+/** No-op if the user reconnected meanwhile, so the next expiry is notified. */
+export function markReauthNotified(principalId: string): void {
+  openDb()
+    .prepare(
+      `UPDATE uala_connections SET reauth_notified_at = ?
+       WHERE principal_id = ? AND reauth_required_at IS NOT NULL`,
+    )
+    .run(nowIso(), principalId);
+}
+
+/** `message` must be a safe category, never a response body. */
 export function markConnectionError(
   principalId: string,
-  errorMessage: string,
+  message: string,
 ): void {
   openDb()
     .prepare(
@@ -281,29 +394,65 @@ export function markConnectionError(
        SET last_error = ?, updated_at = ?
        WHERE principal_id = ?`,
     )
-    .run(errorMessage.slice(0, 500), nowIso(), principalId);
+    .run(message, nowIso(), principalId);
 }
 
-export function clearConnectionError(principalId: string): void {
-  openDb()
-    .prepare(
-      `UPDATE uala_connections SET last_error = NULL, updated_at = ?
-       WHERE principal_id = ?`,
-    )
-    .run(nowIso(), principalId);
-}
-
-export function markAccessTokenExpired(principalId: string): void {
+/**
+ * Makes the next read refresh the access token. With `rejectedToken` it only
+ * expires that one: if somebody already refreshed it, the new one stays.
+ */
+export function expireAccessToken(
+  principalId: string,
+  rejectedToken?: string,
+): void {
+  const connection = getConnection(principalId);
+  if (
+    !connection ||
+    (rejectedToken !== undefined && connection.accessToken !== rejectedToken)
+  ) {
+    return;
+  }
   openDb()
     .prepare(
       `UPDATE uala_connections SET expires_at = 0, updated_at = ?
-       WHERE principal_id = ?`,
+       WHERE principal_id = ? AND refresh_token = ?`,
     )
-    .run(nowIso(), principalId);
+    .run(nowIso(), principalId, connection.grantVersion);
 }
 
 export function deleteConnection(principalId: string): void {
   openDb()
     .prepare("DELETE FROM uala_connections WHERE principal_id = ?")
     .run(principalId);
+}
+
+/**
+ * Takes the right to refresh a user's grant, across processes. One atomic
+ * statement: it only succeeds if nobody holds the lease or it has expired, so
+ * a crashed holder blocks the others for `ttlMs` at most.
+ */
+export function tryAcquireRefreshLease(
+  principalId: string,
+  owner: string,
+  ttlMs: number,
+): boolean {
+  const now = Date.now();
+  const { changes } = openDb()
+    .prepare(
+      `INSERT INTO uala_refresh_leases (principal_id, owner, expires_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(principal_id) DO UPDATE SET
+         owner = excluded.owner, expires_at = excluded.expires_at
+       WHERE uala_refresh_leases.expires_at <= ?`,
+    )
+    .run(principalId, owner, now + ttlMs, now);
+  return changes > 0;
+}
+
+export function releaseRefreshLease(principalId: string, owner: string): void {
+  openDb()
+    .prepare(
+      "DELETE FROM uala_refresh_leases WHERE principal_id = ? AND owner = ?",
+    )
+    .run(principalId, owner);
 }

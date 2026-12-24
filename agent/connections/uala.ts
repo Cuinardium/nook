@@ -4,11 +4,11 @@ import {
 } from "eve/connections";
 import { nookUserOf } from "../lib/caller";
 import { UALA_MCP_URL, UALA_TOOL_ALLOWLIST } from "../lib/uala/config";
-import { hasActiveConnection } from "../lib/uala/connection-store";
 import {
-  forceAccessTokenRefresh,
-  getValidAccessToken,
-} from "../lib/uala/tokens";
+  expireAccessToken,
+  hasActiveConnection,
+} from "../lib/uala/connection-store";
+import { getValidAccessToken } from "../lib/uala/tokens";
 
 /**
  * Per-user, read-only Ualá MCP connection. Only registered nook users with an
@@ -21,6 +21,9 @@ export default defineDynamic((ctx) => {
   if (!user || !hasActiveConnection(user.principalId)) {
     return null;
   }
+  // eve does not tell evict which token was rejected, so remember the last one
+  // handed out: if another caller already replaced it, there is nothing to do.
+  let issuedToken: string | undefined;
   return defineMcpClientConnection({
     url: UALA_MCP_URL,
     description:
@@ -30,11 +33,12 @@ export default defineDynamic((ctx) => {
       principalType: "user",
       getToken: async () => {
         const token = await getValidAccessToken(user.principalId);
+        issuedToken = token.accessToken;
         return { token: token.accessToken, expiresAt: token.expiresAt };
       },
       evict: async () => {
         try {
-          await forceAccessTokenRefresh(user.principalId);
+          expireAccessToken(user.principalId, issuedToken);
         } catch {
           // Best effort: the runtime retries getToken after evicting.
         }
