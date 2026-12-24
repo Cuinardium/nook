@@ -368,7 +368,7 @@ function cleanText(value: string | null, maxLength: number): string | null {
 /** One line for the user, with stored bank data only. */
 export function describeMovement(movement: UalaMovement): string {
   return [
-    cleanText(movement.date, 40) ?? "sin fecha",
+    cleanText(localDate(movement.date), 40) ?? "sin fecha",
     `${cleanText(movement.currency, 10)} ${movement.amount}`,
     cleanText(movement.title, 60) || ualaSourceLabel(movement.source),
   ].join(" · ");

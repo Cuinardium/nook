@@ -579,6 +579,15 @@ describe("uala_discard", () => {
     assert.doesNotMatch(prompt, /l1|m2/);
   });
 
+  it("shows dates as the user lived them", () => {
+    store.recordPoll("ana", "checking:ARS", []);
+    store.recordPoll("ana", "checking:ARS", [
+      movement("m1", { date: "2026-12-21T01:30:00Z" }),
+    ]);
+    const { movements } = discard.matchPending("ana", ["m1"]);
+    assert.match(discard.discardPrompt(movements), /- 2026-12-20 22:30 · /);
+  });
+
   it("is refused, unseen, when an id is not pending", async () => {
     // Its real value needs an eve context; the turn's caller decides anyway.
     mock.method(sessionOwner, "get", () => null);

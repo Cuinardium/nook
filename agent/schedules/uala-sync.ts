@@ -2,16 +2,11 @@ import { defineSchedule } from "eve/schedules";
 import { sessions } from "eve/server";
 import telegram from "../channels/telegram";
 import { telegramAuthForUser } from "../lib/caller";
+import { remoteUalaIds } from "../lib/ledger-repo";
 import { log } from "../lib/log";
 import { syncUsers } from "../lib/uala/delivery";
 import { notifyTelegram } from "../lib/uala/notify";
 import { getUsers } from "../lib/users";
-
-// INTEGRATION PLACEHOLDER: delete this and import remoteUalaIds from
-// ../lib/ledger-repo. Until then nothing is resent nor marked as recorded.
-const remoteUalaIds = async (): Promise<Set<string>> => {
-  throw new Error("remoteUalaIds todavía no está integrado");
-};
 
 let running = false;
 
@@ -43,7 +38,7 @@ export default defineSchedule({
           sessions
             .attach(sessionId)
             .stream({ startIndex, follow: false, signal }),
-        remoteUalaIds,
+        remoteUalaIds: (user) => remoteUalaIds(user),
       });
     } finally {
       running = false;
