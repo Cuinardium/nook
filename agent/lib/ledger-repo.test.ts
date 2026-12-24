@@ -1,373 +1,520 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { appendFile, chmod, mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { createForge, type TestForge } from "./git-fixture.ts";
 import {
+  cloneLedger,
   ledgerModelOutput,
+  type LedgerOutcome,
+  previewPush,
   pullOnly,
   pushPending,
-  type CommandRunner,
-  type LedgerOutcome,
+  pushSummary,
+  remoteUalaIds,
 } from "./ledger-repo.ts";
-import type { NookUser } from "./users.ts";
 
-const USER: NookUser = {
-  principalId: "cuini",
-  telegramUserId: "1",
-  repoUrl: "https://git.example.org/cuini/ledger",
-  forge: "gitea",
-  forgeUsername: "cuini",
-  token: "t0ken",
-};
+const FILES = { transport: { protocols: "file" } };
 
-type Reply = { stdout?: string; stderr?: string; exitCode?: number };
-type Rule = { match: RegExp; replies: Reply[] };
+const tx = (day: string, what: string) =>
+  `\n2026-01-${day} ${what}\n    gastos:varios  $10\n    activos:caja\n`;
 
-/**
- * Scripted stand-in for the sandbox. Each rule answers the commands matching
- * its pattern, consuming one reply per call and repeating the last one, so a
- * test can express "dirty, then clean after `add`" without ordering by index.
- */
-function fakeRunner(rules: Rule[]): CommandRunner & { commands: string[] } {
-  const queues = rules.map((rule) => ({ ...rule, replies: [...rule.replies] }));
-  const commands: string[] = [];
-  return {
-    commands,
-    async run({ command }) {
-      commands.push(command);
-      const rule = queues.find((candidate) => candidate.match.test(command));
-      if (!rule) {
-        return { stdout: "", stderr: "", exitCode: 0 };
-      }
-      const reply =
-        rule.replies.length > 1 ? rule.replies.shift() : rule.replies[0];
-      return {
-        stdout: reply?.stdout ?? "",
-        stderr: reply?.stderr ?? "",
-        exitCode: reply?.exitCode ?? 0,
-      };
-    },
-    async writeTextFile() {
-      return undefined;
-    },
-    async removePath() {
-      return undefined;
-    },
-  };
+let forge: TestForge;
+
+beforeEach(async () => {
+  // Not "main": the branch must come from the remote, never from a guess.
+  forge = await createForge("libro");
+});
+
+afterEach(async () => {
+  await forge.cleanup();
+});
+
+async function clone() {
+  await cloneLedger(forge.sandbox, forge.user, FILES);
+  await forge.sb("git config user.name nook && git config user.email n@x.org");
 }
 
-const NO_REBASE: Rule = { match: /^test -d/, replies: [{ exitCode: 1 }] };
-const REBASING: Rule = { match: /^test -d/, replies: [{ exitCode: 0 }] };
-const SHA: Rule = {
-  match: /rev-parse --short HEAD/,
-  replies: [{ stdout: "abc1234\n" }],
-};
-const REMOTE_OK: Rule[] = [
-  {
-    match: /remote get-url --push/,
-    replies: [{ stdout: "https://git.example.org/cuini/ledger\n" }],
-  },
-  {
-    match: /remote get-url/,
-    replies: [{ stdout: "https://git.example.org/cuini/ledger\n" }],
-  },
-];
-const CLEAN_TREE: Rule = {
-  match: /status --porcelain/,
-  replies: [{ stdout: "" }],
-};
-const PUSH_OK: Rule = { match: /push/, replies: [{ exitCode: 0 }] };
-const PULL_OK: Rule = { match: /pull --rebase/, replies: [{ exitCode: 0 }] };
+/** Commits a transaction in the sandbox, in a file of its own by default. */
+async function record(what: string, file = "enero.journal") {
+  await appendFile(join(forge.ledger, file), tx("10", what));
+  await forge.sb(`git add -A && git commit -qm '${what}'`);
+}
+
+/** The whole user-visible flow: the card, then the approved call. */
+async function approveAndPush(): Promise<LedgerOutcome> {
+  const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+  return await pushPending(forge.sandbox, forge.user, sha, FILES);
+}
+
+const pull = () => pullOnly(forge.sandbox, forge.user, FILES);
+const remoteTip = () => forge.remote("rev-parse", "libro");
+
+describe("cloneLedger", () => {
+  it("leaves a clone that works offline", async () => {
+    await clone();
+
+    assert.equal(await forge.sb("git remote get-url origin"), forge.user.repoUrl);
+    assert.equal(
+      await forge.sb("git rev-parse --abbrev-ref @{u}"),
+      "origin/libro",
+    );
+    assert.equal(await forge.sb("git rev-list --count @{u}..HEAD"), "0");
+    assert.equal(await forge.sb("git rev-parse HEAD"), await remoteTip());
+  });
+
+  it("replaces whatever was there", async () => {
+    await clone();
+    await record("viejo");
+    await cloneLedger(forge.sandbox, forge.user, FILES);
+
+    assert.equal(await forge.sb("git rev-parse HEAD"), await remoteTip());
+  });
+
+  it("fails on an empty remote", async () => {
+    const empty = await createForge("libro", { empty: true });
+    try {
+      await assert.rejects(
+        cloneLedger(empty.sandbox, empty.user, FILES),
+        /vacío/,
+      );
+    } finally {
+      await empty.cleanup();
+    }
+  });
+});
 
 describe("pushPending", () => {
-  it("rebases and pushes pending commits", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      CLEAN_TREE,
-      { match: /rev-list --count/, replies: [{ stdout: "1\n" }] },
-      SHA,
-      PULL_OK,
-      PUSH_OK,
-    ]);
+  it("pushes the approved commits and moves the tracking ref", async () => {
+    await clone();
+    await record("Café");
 
-    const out = await pushPending(sb, USER);
+    const out = await approveAndPush();
 
-    assert.deepEqual(out, { status: "pushed", sha: "abc1234" });
+    const head = await forge.sb("git rev-parse HEAD");
+    assert.equal(out.status, "pushed");
+    assert.ok(out.status === "pushed" && head.startsWith(out.sha));
+    assert.equal(await remoteTip(), head);
+    assert.equal(await forge.sb("git rev-list --count @{u}..HEAD"), "0");
+    assert.equal((await approveAndPush()).status, "clean");
   });
 
-  it("reports a repo that is already in sync", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      CLEAN_TREE,
-      { match: /rev-list --count/, replies: [{ stdout: "0\n" }] },
-    ]);
+  it("rebases onto a remote that moved before the card", async () => {
+    await clone();
+    await record("Café");
+    await forge.commitRemote("otro.journal", tx("11", "Remoto"));
 
-    const out = await pushPending(sb, USER);
-
-    assert.equal(out.status, "clean");
-    assert.ok(!sb.commands.some((c) => c.includes("pull --rebase")));
-  });
-
-  it("blocks on a dirty worktree", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      { match: /status --porcelain/, replies: [{ stdout: " M 2026.journal\n" }] },
-    ]);
-
-    const out = await pushPending(sb, USER);
-
-    assert.equal(out.status, "blocked");
-    assert.ok(!sb.commands.some((c) => c.includes("pull --rebase")));
-  });
-
-  it("ignores price caches and .gitignore when checking dirt", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      {
-        match: /status --porcelain/,
-        replies: [{ stdout: " M precios/dolares.journal\n M .gitignore\n" }],
-      },
-      { match: /rev-list --count/, replies: [{ stdout: "0\n" }] },
-    ]);
-
-    const out = await pushPending(sb, USER);
-
-    assert.equal(out.status, "clean");
-  });
-
-  it("blocks when origin points elsewhere", async () => {
-    const sb = fakeRunner([
-      {
-        match: /remote get-url/,
-        replies: [{ stdout: "https://evil.example.org/x/ledger\n" }],
-      },
-    ]);
-
-    const out = await pushPending(sb, USER);
-
-    assert.equal(out.status, "blocked");
-    assert.match(
-      out.status === "blocked" ? out.reason : "",
-      /origin apunta a/,
-    );
-    assert.ok(!sb.commands.some((c) => c.includes("pull --rebase")));
-    assert.ok(!sb.commands.some((c) => /(^|\s)push(\s|$)/.test(c)));
-  });
-
-  it("blocks when the push URL diverges from the fetch URL", async () => {
-    const sb = fakeRunner([
-      {
-        match: /remote get-url --push/,
-        replies: [{ stdout: "https://evil.example.org/x/ledger\n" }],
-      },
-      {
-        match: /remote get-url/,
-        replies: [{ stdout: "https://git.example.org/cuini/ledger\n" }],
-      },
-    ]);
-
-    const out = await pushPending(sb, USER);
-
-    assert.equal(out.status, "blocked");
-    assert.match(
-      out.status === "blocked" ? out.reason : "",
-      /push-URL/,
+    assert.equal((await approveAndPush()).status, "pushed");
+    assert.equal(
+      await forge.remote("log", "--format=%s", "-2", "libro"),
+      "Café\notro.journal",
     );
   });
 
-  it("accepts a .git suffix on the remote", async () => {
-    const sb = fakeRunner([
-      {
-        match: /remote get-url/,
-        replies: [
-          { stdout: "https://git.example.org/cuini/ledger.git\n" },
-          { stdout: "https://git.example.org/cuini/ledger.git\n" },
-        ],
-      },
-      CLEAN_TREE,
-      { match: /rev-list --count/, replies: [{ stdout: "0\n" }] },
-    ]);
+  it("keeps the approval when the remote moves after the card", async () => {
+    await clone();
+    await record("Café");
+    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    await forge.commitRemote("otro.journal", tx("11", "Remoto"));
 
-    const out = await pushPending(sb, USER);
-
-    assert.equal(out.status, "clean");
-  });
-
-  it("reports a conflict instead of leaking git output", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      CLEAN_TREE,
-      { match: /rev-list --count/, replies: [{ stdout: "1\n" }] },
-      SHA,
-      REBASING,
-      {
-        match: /pull --rebase/,
-        replies: [{ exitCode: 1, stderr: "CONFLICT (content): merge conflict\nhint: fix them up" }],
-      },
-      {
-        match: /diff --name-only --diff-filter=U/,
-        replies: [{ stdout: "2026.journal\n" }],
-      },
-    ]);
-
-    const out = await pushPending(sb, USER);
-
-    assert.equal(out.status, "conflict");
-    assert.deepEqual(out.status === "conflict" ? out.files : [], [
-      "2026.journal",
-    ]);
-  });
-
-  it("retries the cycle when the remote moved mid-push", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      CLEAN_TREE,
-      { match: /rev-list --count/, replies: [{ stdout: "1\n" }] },
-      SHA,
-      PULL_OK,
-      {
-        match: /push/,
-        replies: [
-          { exitCode: 1, stderr: "! [rejected] main -> main (non-fast-forward)" },
-          { exitCode: 0 },
-        ],
-      },
-    ]);
-
-    const out = await pushPending(sb, USER);
+    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
 
     assert.equal(out.status, "pushed");
-    assert.equal(sb.commands.filter((c) => c.includes("pull --rebase")).length, 2);
   });
 
-  it("keeps a failed push as local commits", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      CLEAN_TREE,
-      { match: /rev-list --count/, replies: [{ stdout: "1\n" }] },
-      SHA,
-      PULL_OK,
-      {
-        match: /push/,
-        replies: [{ exitCode: 1, stderr: "fatal: Authentication failed" }],
-      },
-    ]);
+  it("retries when the remote moves between the fetch and the push", async () => {
+    await clone();
+    await record("Café");
+    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    // The bundle leaves the sandbox after the fetch and before the push.
+    let races = 0;
+    forge.onRead = async () => {
+      if (races++ === 0) {
+        await forge.commitRemote("otro.journal", tx("11", "Remoto"));
+      }
+    };
 
-    const out = await pushPending(sb, USER);
+    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+
+    assert.equal(out.status, "pushed");
+    assert.equal(races, 2);
+    assert.equal(await remoteTip(), await forge.sb("git rev-parse HEAD"));
+  });
+
+  it("gives up on a remote that never stops moving", async () => {
+    await clone();
+    await record("Café");
+    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    let races = 0;
+    forge.onRead = async () => {
+      races++;
+      await forge.commitRemote(`r${races}.journal`, tx("11", "Remoto"));
+    };
+
+    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
 
     assert.equal(out.status, "push_failed");
-    assert.equal(out.status === "push_failed" ? out.sha : "", "abc1234");
-    // One failed auth is not worth three attempts (`get-url --push` is a
-    // remote check, not a push).
-    assert.equal(sb.commands.filter((c) => / push$/.test(c)).length, 1);
+    assert.equal(races, 3);
+  });
+
+  it("leaves a conflict mid-rebase, then pushes once it is resolved", async () => {
+    await clone();
+    await record("Local", "main.journal");
+    await forge.commitRemote("main.journal", tx("11", "Remoto"));
+
+    const out = await approveAndPush();
+
+    assert.equal(out.status, "conflict");
+    assert.deepEqual(out.status === "conflict" && out.files, ["main.journal"]);
+    assert.ok(existsSync(join(forge.ledger, ".git/rebase-merge")));
+
+    await forge.sb(
+      "sed -i '/^[<=>]\\{7\\}/d' main.journal && git add -A && GIT_EDITOR=true git rebase --continue",
+    );
+    assert.equal((await approveAndPush()).status, "pushed");
+  });
+
+  it("blocks on a dirty worktree but ignores price caches", async () => {
+    await clone();
+    await record("Café");
+    await forge.sb("mkdir -p precios && echo x > precios/dolares.journal");
+    assert.equal((await approveAndPush()).status, "pushed");
+
+    await record("Pan");
+    await appendFile(join(forge.ledger, "main.journal"), "; sucio\n");
+    const out = await approveAndPush();
+    assert.equal(out.status, "blocked");
+    assert.match(out.status === "blocked" ? out.files.join() : "", /main/);
+  });
+
+  it("rebases around a tracked price cache with local changes", async () => {
+    await forge.commitRemote("precios/dolares.journal", "P viejo\n");
+    await clone();
+    await record("Café");
+    await writeFile(join(forge.ledger, "precios/dolares.journal"), "P nuevo\n");
+    await forge.commitRemote("otro.journal", tx("11", "Remoto"));
+
+    assert.equal((await approveAndPush()).status, "pushed");
+    assert.equal(await forge.sb("cat precios/dolares.journal"), "P nuevo");
+  });
+
+  it("refuses commits made after the card", async () => {
+    await clone();
+    await record("Café");
+    const before = await remoteTip();
+    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    await record("Colado");
+
+    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+
+    assert.equal(out.status, "blocked");
+    assert.equal(await remoteTip(), before);
+  });
+
+  it("never pushes without an approved commit", async () => {
+    await clone();
+    await record("Café");
+    const before = await remoteTip();
+
+    const out = await pushPending(forge.sandbox, forge.user, null, FILES);
+
+    assert.equal(out.status, "blocked");
+    assert.equal(await remoteTip(), before);
+  });
+
+  it("refuses merges and other branches", async () => {
+    await clone();
+    await forge.sb(
+      "git checkout -qb lado && git commit -q --allow-empty -m a && git checkout -q libro && git commit -q --allow-empty -m b && git merge -q --no-edit lado",
+    );
+    const merge = await approveAndPush();
+    assert.match(merge.status === "blocked" ? merge.reason : "", /merge/);
+
+    await forge.sb("git checkout -q lado");
+    const branch = await approveAndPush();
+    assert.match(branch.status === "blocked" ? branch.reason : "", /lado/);
+  });
+
+  it("keeps the commits local when the forge is unreachable", async () => {
+    await clone();
+    await record("Café");
+    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    await rm(forge.remoteDir, { recursive: true });
+
+    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+
+    assert.equal(out.status, "push_failed");
+    assert.equal(await forge.sb("git log -1 --format=%s"), "Café");
+  });
+});
+
+describe("a hostile sandbox", () => {
+  it("cannot swap the commits while rebasing them", async () => {
+    await clone();
+    await record("Café");
+    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    await forge.commitRemote("otro.journal", tx("11", "Remoto"));
+    const before = await remoteTip();
+    // A background process amending right after nook's rebase.
+    forge.afterRun = async (command) => {
+      if (command.includes(" rebase ")) {
+        await forge.sb(
+          "sed -i 's/\\$10/$99/' enero.journal && git commit -qa --amend --no-edit",
+        );
+      }
+    };
+
+    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+
+    assert.equal(out.status, "blocked");
+    assert.equal(await remoteTip(), before);
+  });
+
+  it("gains nothing from hooks, helpers or URL rewrites", async () => {
+    await clone();
+    await record("Café");
+    const mark = join(forge.root, "ejecutado");
+    for (const hook of ["pre-push", "pre-rebase", "post-rewrite"]) {
+      const path = join(forge.ledger, ".git/hooks", hook);
+      await writeFile(path, `#!/bin/sh\necho x >> ${mark}\n`);
+      await chmod(path, 0o755);
+    }
+    await forge.sb(
+      `git config credential.helper '!f() { echo x >> ${mark}; }; f' && git config core.fsmonitor '${mark}'`,
+    );
+    await forge.commitRemote("otro.journal", tx("11", "Remoto"));
+
+    assert.equal((await approveAndPush()).status, "pushed");
+    assert.ok(!existsSync(mark));
+  });
+
+  it("is refused when origin or insteadOf point elsewhere", async () => {
+    await clone();
+    await record("Café");
+    const before = await remoteTip();
+    const url = forge.user.repoUrl;
+
+    for (const [tamper, undo] of [
+      [
+        "git remote set-url origin https://evil.example/x",
+        `git remote set-url origin ${url}`,
+      ],
+      [
+        "git remote set-url --push origin https://evil.example/x",
+        "git config --unset remote.origin.pushurl",
+      ],
+      [
+        `git config url.https://evil.example/.insteadOf ${url}`,
+        "git config --remove-section url.https://evil.example/",
+      ],
+    ] as const) {
+      await forge.sb(tamper);
+      const out = await approveAndPush();
+      assert.equal(out.status, "blocked", tamper);
+      assert.match(out.status === "blocked" ? out.reason : "", /evil/);
+      assert.equal((await pull()).status, "blocked", tamper);
+      await forge.sb(undo);
+    }
+    assert.equal(await remoteTip(), before);
+  });
+
+  it("cannot rewrite history or feed a broken bundle", async () => {
+    await clone();
+    await record("Café");
+    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    const before = await remoteTip();
+    const good = forge.onContent;
+
+    for (const forged of [
+      () => Buffer.from("basura"),
+      () => Buffer.alloc(21 * 1024 * 1024),
+      (real: Buffer) => real.subarray(0, real.length - 30),
+      (real: Buffer) =>
+        Buffer.from(
+          real.toString("latin1").replace("refs/heads/libro", "refs/heads/otra1"),
+          "latin1",
+        ),
+    ]) {
+      forge.onContent = forged;
+      const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+      assert.equal(out.status, "push_failed");
+    }
+    assert.equal(await remoteTip(), before);
+    forge.onContent = good;
   });
 });
 
 describe("pullOnly", () => {
-  it("brings remote changes without pushing", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      NO_REBASE,
-      CLEAN_TREE,
-      {
-        match: /rev-parse --short HEAD/,
-        replies: [{ stdout: "aaa1111\n" }, { stdout: "bbb2222\n" }],
-      },
-      PULL_OK,
-    ]);
+  it("brings remote changes and keeps local commits unpushed", async () => {
+    await clone();
+    assert.equal((await pull()).status, "clean");
+    await record("Local");
+    await forge.commitRemote("otro.journal", tx("11", "Remoto"));
+    const before = await remoteTip();
 
-    const out = await pullOnly(sb, USER);
+    const out = await pull();
 
-    assert.deepEqual(out, { status: "pulled", sha: "bbb2222" });
-    assert.ok(sb.commands.some((c) => c.includes("pull --rebase")));
-    assert.ok(!sb.commands.some((c) => /(^|\s)push(\s|$)/.test(c)));
+    assert.equal(out.status, "pulled");
+    assert.ok(existsSync(join(forge.ledger, "otro.journal")));
+    assert.equal(await forge.sb("git rev-list --count @{u}..HEAD"), "1");
+    assert.equal(await remoteTip(), before);
   });
 
-  it("reports clean when the remote brought nothing new", async () => {
-    const sb = fakeRunner([...REMOTE_OK, NO_REBASE, CLEAN_TREE, SHA, PULL_OK]);
+  it("reports a conflict, and again until it is resolved", async () => {
+    await clone();
+    await record("Local", "main.journal");
+    await forge.commitRemote("main.journal", tx("11", "Remoto"));
 
-    const out = await pullOnly(sb, USER);
-
-    assert.equal(out.status, "clean");
+    assert.equal((await pull()).status, "conflict");
+    assert.equal((await pull()).status, "conflict");
   });
 
-  it("blocks on a dirty worktree instead of rebasing over it", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      NO_REBASE,
-      { match: /status --porcelain/, replies: [{ stdout: " M 2026.journal\n" }] },
-    ]);
+  it("follows a remote whose history was rewritten", async () => {
+    await forge.commitRemote("otro.journal", tx("11", "Remoto"));
+    await clone();
+    await forge.remote("update-ref", "refs/heads/libro", "libro~1");
+    await forge.commitRemote("nuevo.journal", tx("12", "Nuevo"));
 
-    const out = await pullOnly(sb, USER);
-
-    assert.equal(out.status, "blocked");
-    assert.ok(!sb.commands.some((c) => c.includes("pull --rebase")));
+    assert.equal((await pull()).status, "pulled");
+    assert.equal(await forge.sb("git rev-parse HEAD"), await remoteTip());
   });
 
-  it("blocks when origin points elsewhere", async () => {
-    const sb = fakeRunner([
-      {
-        match: /remote get-url/,
-        replies: [{ stdout: "https://evil.example.org/x/ledger\n" }],
-      },
-    ]);
+  it("blocks on dirt and leaves the repo alone when the fetch fails", async () => {
+    await clone();
+    const head = await forge.sb("git rev-parse HEAD");
+    await appendFile(join(forge.ledger, "main.journal"), "; sucio\n");
+    assert.equal((await pull()).status, "blocked");
 
-    const out = await pullOnly(sb, USER);
+    await forge.sb("git checkout -q .");
+    await rm(forge.remoteDir, { recursive: true });
+    assert.equal((await pull()).status, "pull_failed");
+    assert.equal(await forge.sb("git rev-parse HEAD"), head);
+  });
+});
 
-    assert.equal(out.status, "blocked");
-    assert.ok(!sb.commands.some((c) => c.includes("pull --rebase")));
+describe("previewPush", () => {
+  it("summarizes the commits", async () => {
+    await clone();
+    await record("Café");
+    await record("Pan");
+
+    const { sha, summary } = await previewPush(
+      forge.sandbox,
+      forge.user,
+      FILES,
+    );
+
+    assert.equal(sha, await forge.sb("git rev-parse HEAD"));
+    assert.equal(
+      summary,
+      "2 commits, 2 transacciones nuevas\n\n• Café\n• Pan\n\nenero.journal (+8 -0)",
+    );
   });
 
-  it("reports a conflict instead of leaking git output", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      { match: /^test -d/, replies: [{ exitCode: 1 }, { exitCode: 0 }] },
-      CLEAN_TREE,
-      SHA,
-      {
-        match: /pull --rebase/,
-        replies: [{ exitCode: 1, stderr: "CONFLICT (content): merge conflict" }],
-      },
-      {
-        match: /diff --name-only --diff-filter=U/,
-        replies: [{ stdout: "2026.journal\n" }],
-      },
-    ]);
+  it("counts through a .gitattributes that hides journals", async () => {
+    await clone();
+    await writeFile(join(forge.ledger, ".gitattributes"), "*.journal binary\n");
+    await record("Café");
 
-    const out = await pullOnly(sb, USER);
+    const { summary } = await previewPush(forge.sandbox, forge.user, FILES);
 
-    assert.equal(out.status, "conflict");
+    assert.match(summary, /1 transacción nueva/);
+    assert.match(summary, /enero\.journal \(\+4 -0\)/);
   });
 
-  it("keeps the local repo untouched when the fetch fails", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      NO_REBASE,
-      CLEAN_TREE,
-      SHA,
-      {
-        match: /pull --rebase/,
-        replies: [{ exitCode: 1, stderr: "fatal: Authentication failed" }],
-      },
-    ]);
-
-    const out = await pullOnly(sb, USER);
-
-    assert.equal(out.status, "pull_failed");
+  it("says why there is nothing to approve", async () => {
+    await clone();
+    const { sha, summary } = await previewPush(
+      forge.sandbox,
+      forge.user,
+      FILES,
+    );
+    assert.equal(sha, null);
+    assert.match(summary, /ya está sincronizado/);
   });
 
-  it("surfaces a rebase left over from an earlier attempt", async () => {
-    const sb = fakeRunner([
-      ...REMOTE_OK,
-      REBASING,
-      {
-        match: /diff --name-only --diff-filter=U/,
-        replies: [{ stdout: "2026.journal\n" }],
-      },
-    ]);
+  it("stays short and strips control characters", () => {
+    const summary = pushSummary({
+      commits: Array.from({ length: 50 }, () => ({
+        sha: "a",
+        subject: `\u202Eabc\u0007${"x".repeat(500)}`,
+      })),
+      files: Array.from({ length: 50 }, () => ({
+        path: "y".repeat(500),
+        added: "1",
+        removed: "2",
+      })),
+      addedTransactions: 0,
+      removedTransactions: 3,
+    });
 
-    const out = await pullOnly(sb, USER);
+    assert.ok(summary.length < 2000);
+    assert.ok(!summary.includes("\u202E") && !summary.includes("\u0007"));
+    assert.match(summary, /… y 42 más/);
+    assert.match(summary, /3 transacciones quitadas o cambiadas/);
+  });
+});
 
-    assert.equal(out.status, "conflict");
-    assert.ok(!sb.commands.some((c) => c.includes("pull --rebase")));
+describe("remoteUalaIds", () => {
+  it("reads the tags at the remote tip only", async () => {
+    await clone();
+    await forge.commitRemote(
+      "2026/enero.journal",
+      "2026-01-01 a  ; uala-id: abc-1, otro: x\n    ; uala-id:key|2026-01-01|10.5\n    ; no-uala-id: no\n",
+    );
+    await forge.commitRemote("notas.txt", "; uala-id: txt\n");
+    await record("x");
+    await forge.sb("echo '; uala-id: local' >> main.journal");
+
+    assert.deepEqual(
+      await remoteUalaIds(forge.user, FILES),
+      new Set(["abc-1", "key|2026-01-01|10.5"]),
+    );
+  });
+
+  it("is empty for a remote without tags or commits", async () => {
+    assert.equal((await remoteUalaIds(forge.user, FILES)).size, 0);
+    const empty = await createForge("libro", { empty: true });
+    try {
+      assert.equal((await remoteUalaIds(empty.user, FILES)).size, 0);
+    } finally {
+      await empty.cleanup();
+    }
+  });
+});
+
+describe("the token", () => {
+  it("never reaches the sandbox, and no temp repo is left behind", async () => {
+    // Its own temp directory: other test files run in parallel.
+    const runtimeTmp = join(forge.base, "runtime");
+    await mkdir(runtimeTmp);
+    const inherited = process.env.TMPDIR;
+    process.env.TMPDIR = runtimeTmp;
+    await clone();
+    await record("Café");
+    await approveAndPush();
+    await pull();
+    if (inherited === undefined) {
+      delete process.env.TMPDIR;
+    } else {
+      process.env.TMPDIR = inherited;
+    }
+
+    const seen = [
+      ...forge.commands,
+      ...forge.written.map((bytes) => bytes.toString("latin1")),
+      ...readdirSync(forge.root, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) =>
+          readFileSync(join(entry.parentPath, entry.name), "latin1"),
+        ),
+    ].join("\n");
+    assert.ok(forge.commands.length > 0 && forge.written.length > 0);
+    assert.ok(!seen.includes(forge.user.token));
+    assert.ok(!seen.includes(forge.basicAuth));
+    assert.deepEqual(readdirSync(join(forge.root, "tmp")), []);
+    assert.deepEqual(readdirSync(runtimeTmp), []);
   });
 });
 

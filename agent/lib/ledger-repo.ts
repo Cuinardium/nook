@@ -1,21 +1,38 @@
 /**
- * Every networked git operation nook performs on /workspace/ledger.
+ * The ledger clone in the sandbox (/workspace/ledger) and its sync with the
+ * user's forge.
  *
  * Local git (add, commit, status, rebase --continue…) is free: the agent runs
- * it via `bash` and nook trusts its criteria. Only the network goes through
- * here, wrapped in per-operation credentials, with one hard enforcement the
- * agent cannot talk its way around: the `origin` remote must point at the
- * user's own repo. That keeps a tampered remote (`remote set-url`, an extra
- * push URL) from exfiltrating the ledger on an approved push.
+ * it via `bash` and nook trusts its criteria. The sandbox has no network and
+ * no credentials, so the forge side runs in the app runtime (lib/forge.ts)
+ * and commits cross over as git bundles:
+ *
+ *   pull: runtime fetches -> bundle in -> sandbox rebases
+ *   push: the same, then bundle out -> runtime validates it and pushes
+ *
+ * Nothing the sandbox says is trusted for a push. The remote URL comes from
+ * the user registry, the branch from the remote, and the commit from the
+ * validated bundle, which must match what the user approved.
  *
  * Contract: no caller of this module ever sees raw git output. Each entry
  * point returns a `LedgerOutcome`, and the model communicates the result to
  * the user.
  */
 
+import { randomUUID } from "node:crypto";
+import type { SandboxSession } from "eve/sandbox";
 import type { ToolModelOutput } from "eve/tools";
 import { z } from "zod";
-import { gitAuthFlag, withForgeCredentials } from "./forge.ts";
+import {
+  EmptyRemoteError,
+  type ForgeRepo,
+  GitError,
+  type GitTransport,
+  MAX_BUNDLE_BYTES,
+  type PendingChanges,
+  remoteUrl,
+  withForgeRepo,
+} from "./forge.ts";
 import type { NookUser } from "./users.ts";
 
 export const REPO = "/workspace/ledger";
@@ -124,45 +141,49 @@ function nextStepFor(outcome: LedgerOutcome): string | undefined {
     case "blocked":
       return (
         "arreglá la causa que indica `reason` (por ejemplo, commitear lo " +
-        "pendiente) antes de volver a llamar. No repitas la misma llamada."
+        "pendiente) antes de volver a llamar. No repitas la misma llamada " +
+        "salvo que `reason` lo pida."
       );
   }
 }
 
 /** The slice of a sandbox session this module needs. */
-export type CommandRunner = {
-  run(options: { command: string }): PromiseLike<{
-    stdout?: string;
-    stderr?: string;
-    exitCode?: number;
-  }>;
-  writeTextFile(options: {
-    path: string;
-    content: string;
-  }): PromiseLike<unknown>;
-  removePath(options: { path: string; force?: boolean }): PromiseLike<unknown>;
-};
+export type LedgerSandbox = Pick<
+  SandboxSession,
+  "run" | "readFile" | "writeBinaryFile" | "removePath"
+>;
+
+type SyncOptions = { transport?: GitTransport };
 
 type GitResult = { stdout: string; stderr: string; code: number };
 
-async function runGit(sb: CommandRunner, args: string): Promise<GitResult> {
-  const res = await sb.run({ command: `git -C ${REPO} ${args}` });
-  return {
-    stdout: res.stdout ?? "",
-    stderr: res.stderr ?? "",
-    code: res.exitCode ?? 0,
-  };
+/**
+ * No secrets are at stake in here, but a planted hook or fsmonitor should not
+ * decide how nook's own commands behave either.
+ */
+const SANDBOX_GIT = "git -c core.hooksPath=/dev/null -c core.fsmonitor=false";
+
+const BUNDLE_READ_TIMEOUT_MS = 60_000;
+
+async function runGit(sb: LedgerSandbox, args: string): Promise<GitResult> {
+  const res = await sb.run({ command: `${SANDBOX_GIT} -C ${REPO} ${args}` });
+  return { stdout: res.stdout, stderr: res.stderr, code: res.exitCode };
 }
 
 /** Runs a git command and throws when it fails; for steps with no recovery. */
-async function git(sb: CommandRunner, args: string): Promise<string> {
+async function git(sb: LedgerSandbox, args: string): Promise<string> {
   const res = await runGit(sb, args);
   if (res.code !== 0) {
-    throw new Error(
+    throw new GitError(
       `ledger: \`git ${args}\` falló (${res.code}): ${firstLines(res.stderr || res.stdout, 3)}`,
     );
   }
   return res.stdout;
+}
+
+/** Branch names come from the remote and may hold shell metacharacters. */
+function shellQuote(text: string): string {
+  return `'${text.replaceAll("'", "'\\''")}'`;
 }
 
 function firstLines(text: string, count: number): string {
@@ -178,51 +199,59 @@ function normalizeRemote(url: string): string {
 }
 
 /**
- * The one enforcement the agent cannot waive: `origin` (fetch and push URLs)
- * must point at the user's own repo. Returns a reason when it does not.
+ * Pushes never read `origin` from the sandbox, so a tampered remote cannot
+ * redirect them. It is still refused: it means something went wrong in the
+ * clone, and the agent should not keep working on it as if nothing happened.
  */
 async function remoteMismatch(
-  sb: CommandRunner,
+  sb: LedgerSandbox,
   user: NookUser,
 ): Promise<string | null> {
-  const expected = normalizeRemote(user.repoUrl);
+  const url = remoteUrl(user);
+  const expected = normalizeRemote(url);
   const fetch = await runGit(sb, "remote get-url origin");
   if (fetch.code !== 0) {
     return "el repo no tiene remote `origin`";
   }
   if (normalizeRemote(fetch.stdout) !== expected) {
-    return `origin apunta a ${fetch.stdout.trim()}, esperaba ${user.repoUrl}`;
+    return `origin apunta a ${fetch.stdout.trim()}, esperaba ${url}`;
   }
   const push = await runGit(sb, "remote get-url --push origin");
   if (push.code === 0 && normalizeRemote(push.stdout) !== expected) {
-    return `el push-URL de origin apunta a ${push.stdout.trim()}, esperaba ${user.repoUrl}`;
+    return `el push-URL de origin apunta a ${push.stdout.trim()}, esperaba ${url}`;
   }
   return null;
 }
 
-async function relevantDirty(sb: CommandRunner): Promise<string[]> {
+async function relevantDirty(sb: LedgerSandbox): Promise<string[]> {
   return lines((await runGit(sb, "status --porcelain")).stdout).filter(
     isRelevantDirtyLine,
   );
 }
 
-async function rebaseInProgress(sb: CommandRunner): Promise<boolean> {
+async function rebaseInProgress(sb: LedgerSandbox): Promise<boolean> {
   const probe = await sb.run({
     command: `test -d ${REPO}/.git/rebase-merge -o -d ${REPO}/.git/rebase-apply`,
   });
-  return (probe.exitCode ?? 1) === 0;
+  return probe.exitCode === 0;
 }
 
-async function unmergedFiles(sb: CommandRunner): Promise<string[]> {
-  return lines((await runGit(sb, "diff --name-only --diff-filter=U")).stdout);
+async function conflictOutcome(
+  sb: LedgerSandbox,
+  detail: string,
+): Promise<LedgerOutcome> {
+  const files = lines(
+    (await runGit(sb, "diff --name-only --diff-filter=U")).stdout,
+  );
+  return { status: "conflict", files, detail };
 }
 
-async function headSha(sb: CommandRunner): Promise<string> {
+async function headSha(sb: LedgerSandbox): Promise<string> {
   return (await git(sb, "rev-parse --short HEAD")).trim();
 }
 
 /** Commits ahead of the upstream; `null` when there is no upstream to compare. */
-async function aheadCount(sb: CommandRunner): Promise<number | null> {
+async function aheadCount(sb: LedgerSandbox): Promise<number | null> {
   const res = await runGit(sb, "rev-list --count @{u}..HEAD");
   if (res.code !== 0) {
     return null;
@@ -231,63 +260,140 @@ async function aheadCount(sb: CommandRunner): Promise<number | null> {
   return Number.isNaN(n) ? null : n;
 }
 
-type SyncResult =
-  | { kind: "pushed" }
-  | { kind: "conflict"; files: string[]; detail: string }
-  | { kind: "failed"; detail: string };
-
-/**
- * Rebase onto the remote, then push. Retries the whole cycle when someone
- * pushed between our rebase and our push, so an ordinary race never reaches
- * the user. On conflict the repo is deliberately left mid-rebase for the
- * agent to resolve with local git (edit, `add`, `rebase --continue`).
- */
-async function rebaseAndPush(
-  sb: CommandRunner,
-  user: NookUser,
-): Promise<SyncResult> {
-  let outcome: SyncResult = { kind: "failed", detail: "el push no se intentó" };
-
-  await withForgeCredentials(sb as never, user, async () => {
-    const auth = gitAuthFlag();
-    for (let attempt = 0; attempt < PUSH_ATTEMPTS; attempt++) {
-      const pull = await runGit(sb, `${auth} pull --rebase`);
-      if (pull.code !== 0) {
-        outcome = (await rebaseInProgress(sb))
-          ? {
-              kind: "conflict",
-              files: await unmergedFiles(sb),
-              detail: firstLines(pull.stderr || pull.stdout, 4),
-            }
-          : { kind: "failed", detail: firstLines(pull.stderr || pull.stdout, 4) };
-        return;
-      }
-
-      const push = await runGit(sb, `${auth} push`);
-      if (push.code === 0) {
-        outcome = { kind: "pushed" };
-        return;
-      }
-      outcome = {
-        kind: "failed",
-        detail: firstLines(push.stderr || push.stdout, 4),
-      };
-      // Only a non-fast-forward is worth another cycle; anything else (auth,
-      // network) will fail the same way on a retry.
-      if (!/non-fast-forward|fetch first|rejected/i.test(push.stderr)) {
-        return;
-      }
-    }
-  });
-
-  return outcome;
+/** Runs fn with a bundle path in the sandbox that is removed afterwards. */
+async function withSandboxBundle<T>(
+  sb: LedgerSandbox,
+  fn: (path: string) => Promise<T>,
+): Promise<T> {
+  const path = `/tmp/nook-${randomUUID()}.bundle`;
+  try {
+    return await fn(path);
+  } finally {
+    await sb.removePath({ path, force: true });
+  }
 }
 
-/** Push pending commits: rebase onto the remote, then push. */
-export async function pushPending(
-  sb: CommandRunner,
+/** Reads a file the sandbox controls: it may be endless, or never answer. */
+async function readCapped(
+  sb: LedgerSandbox,
+  path: string,
+): Promise<Uint8Array> {
+  const stream = await sb.readFile({
+    path,
+    signal: AbortSignal.timeout(BUNDLE_READ_TIMEOUT_MS),
+  });
+  if (!stream) {
+    throw new GitError("el sandbox no generó el bundle");
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of stream) {
+    size += chunk.byteLength;
+    if (size > MAX_BUNDLE_BYTES) {
+      throw new GitError("el bundle del sandbox es demasiado grande");
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+function trackingRef(repo: ForgeRepo): string {
+  return shellQuote(`refs/remotes/origin/${repo.branch}`);
+}
+
+/**
+ * What `git fetch` would do: the remote's tip lands in the sandbox's tracking
+ * ref. Returns that tip. The working tree is left alone.
+ */
+async function fetchIntoSandbox(
+  sb: LedgerSandbox,
+  repo: ForgeRepo,
+): Promise<string> {
+  const tip = await repo.fetch();
+  const current = await runGit(
+    sb,
+    `rev-parse --verify --quiet ${trackingRef(repo)}`,
+  );
+  const have = current.code === 0 ? current.stdout.trim() : null;
+  if (have === tip) {
+    return tip;
+  }
+  const bundle = await repo.exportBundle(have);
+  await withSandboxBundle(sb, async (path) => {
+    await sb.writeBinaryFile({ path, content: bundle });
+    const refspec = shellQuote(
+      `+refs/heads/${repo.branch}:refs/remotes/origin/${repo.branch}`,
+    );
+    await git(sb, `fetch --quiet --no-tags ${path} ${refspec}`);
+  });
+  return tip;
+}
+
+/** Reason to refuse when HEAD is not on the branch the remote follows. */
+async function wrongBranch(
+  sb: LedgerSandbox,
+  repo: ForgeRepo,
+): Promise<LedgerOutcome | null> {
+  const head = await runGit(sb, "symbolic-ref --quiet --short HEAD");
+  const current = head.stdout.trim();
+  if (head.code === 0 && current === repo.branch) {
+    return null;
+  }
+  return {
+    status: "blocked",
+    reason: `el repo está en ${current ? `la rama ${current}` : "un commit suelto"}; el ledger se sincroniza solo en ${repo.branch}`,
+    files: [],
+  };
+}
+
+/** Rebases HEAD onto the tracking ref. Returns an outcome only on conflict. */
+async function rebaseOntoRemote(
+  sb: LedgerSandbox,
+  repo: ForgeRepo,
+): Promise<LedgerOutcome | null> {
+  const upstream = trackingRef(repo);
+  const upToDate = await runGit(sb, `merge-base --is-ancestor ${upstream} HEAD`);
+  if (upToDate.code === 0) {
+    return null;
+  }
+  // --fork-point is what `git pull --rebase` does. The only dirt that gets
+  // this far is ignorable (price caches), so stashing it around is safe.
+  const rebase = await runGit(sb, `rebase --fork-point --autostash ${upstream}`);
+  if (rebase.code === 0) {
+    return null;
+  }
+  const detail = firstLines(rebase.stderr || rebase.stdout, 4);
+  if (await rebaseInProgress(sb)) {
+    return await conflictOutcome(sb, detail);
+  }
+  throw new GitError(detail);
+}
+
+/**
+ * Brings the commits the remote lacks into the runtime repo. Returns the sha
+ * read from the validated bundle, or null when there is nothing to push.
+ */
+async function exportFromSandbox(
+  sb: LedgerSandbox,
+  repo: ForgeRepo,
+  remoteTip: string,
+): Promise<string | null> {
+  const range = `${shellQuote(`refs/heads/${repo.branch}`)} ^${remoteTip}`;
+  // git refuses to create an empty bundle.
+  if ((await git(sb, `rev-list --count ${range}`)).trim() === "0") {
+    return null;
+  }
+  return await withSandboxBundle(sb, async (path) => {
+    await git(sb, `bundle create --quiet --version=2 ${path} ${range}`);
+    return await repo.importBundle(await readCapped(sb, path));
+  });
+}
+
+/** Local reasons not to push, checked before any network. */
+async function pushPreflight(
+  sb: LedgerSandbox,
   user: NookUser,
-): Promise<LedgerOutcome> {
+): Promise<LedgerOutcome | null> {
   const mismatch = await remoteMismatch(sb, user);
   if (mismatch) {
     return { status: "blocked", reason: mismatch, files: [] };
@@ -302,20 +408,223 @@ export async function pushPending(
     };
   }
 
-  if ((await aheadCount(sb)) === 0) {
-    return { status: "clean", reason: "el repo ya está sincronizado" };
+  if (await rebaseInProgress(sb)) {
+    return await conflictOutcome(
+      sb,
+      "hay un rebase en curso de un intento anterior",
+    );
   }
 
-  const sha = await headSha(sb);
-  const result = await rebaseAndPush(sb, user);
-  if (result.kind === "pushed") {
-    // The rebase may have rewritten our commits, so read HEAD again.
-    return { status: "pushed", sha: await headSha(sb) };
+  if ((await aheadCount(sb)) === 0) {
+    return ALREADY_SYNCED;
   }
-  if (result.kind === "conflict") {
-    return { status: "conflict", files: result.files, detail: result.detail };
+  return null;
+}
+
+const ALREADY_SYNCED: LedgerOutcome = {
+  status: "clean",
+  reason: "el repo ya está sincronizado",
+};
+
+const MERGES_PENDING: LedgerOutcome = {
+  status: "blocked",
+  reason:
+    "hay commits de merge sin pushear; aplanalos con `git rebase @{u}` y volvé a llamar `push`",
+  files: [],
+};
+
+const APPROVAL_STALE: LedgerOutcome = {
+  status: "blocked",
+  reason:
+    "los commits no son los que aprobó el usuario (cambiaron desde la tarjeta); volvé a llamar `push` para pedir otra aprobación",
+  files: [],
+};
+
+/** What the approval card shows, and the commit an approval is good for. */
+export type PushPreview = { sha: string | null; summary: string };
+
+/**
+ * Describes the pending commits for the approval card. Computed from the
+ * bundle, in the runtime: the sandbox cannot misreport what it holds. A null
+ * sha means nothing can be pushed; `pushPending` will then say why.
+ */
+export async function previewPush(
+  sb: LedgerSandbox,
+  user: NookUser,
+  options: SyncOptions = {},
+): Promise<PushPreview> {
+  const nothing = (outcome: LedgerOutcome): PushPreview => ({
+    sha: null,
+    summary: `No hay nada listo para pushear: ${"reason" in outcome ? outcome.reason : "hay un rebase en curso"}.`,
+  });
+  try {
+    const refused = await pushPreflight(sb, user);
+    if (refused) {
+      return nothing(refused);
+    }
+    return await withForgeRepo(
+      user,
+      async (repo) => {
+        const tip = await fetchIntoSandbox(sb, repo);
+        const off = await wrongBranch(sb, repo);
+        if (off) {
+          return nothing(off);
+        }
+        const sha = await exportFromSandbox(sb, repo, tip);
+        if (!sha) {
+          return nothing(ALREADY_SYNCED);
+        }
+        if (await repo.hasMerges(tip, sha)) {
+          return nothing(MERGES_PENDING);
+        }
+        return { sha, summary: pushSummary(await repo.pendingChanges(tip, sha)) };
+      },
+      options,
+    );
+  } catch (err) {
+    if (err instanceof GitError) {
+      return {
+        sha: null,
+        summary: "No pude leer los commits pendientes, así que no voy a pushear.",
+      };
+    }
+    throw err;
   }
-  return { status: "push_failed", sha, detail: result.detail };
+}
+
+/** Telegram drops the approve button past 4000 characters; stay far below. */
+const MAX_LISTED = 8;
+const MAX_LINE = 80;
+
+export function pushSummary(changes: PendingChanges): string {
+  const { commits, files, addedTransactions, removedTransactions } = changes;
+  const counts = [
+    plural(commits.length, "commit", "commits"),
+    plural(addedTransactions, "transacción nueva", "transacciones nuevas"),
+  ];
+  if (removedTransactions > 0) {
+    counts.push(
+      plural(
+        removedTransactions,
+        "transacción quitada o cambiada",
+        "transacciones quitadas o cambiadas",
+      ),
+    );
+  }
+  return [
+    counts.join(", "),
+    "",
+    ...listed(commits.map((commit) => `• ${oneLine(commit.subject)}`)),
+    "",
+    ...listed(
+      files.map((f) => `${oneLine(f.path)} (+${f.added} -${f.removed})`),
+    ),
+  ].join("\n");
+}
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+function listed(items: string[]): string[] {
+  const rest = items.length - MAX_LISTED;
+  return rest > 0
+    ? [...items.slice(0, MAX_LISTED), `… y ${rest} más`]
+    : items;
+}
+
+/** Subjects and paths are untrusted: no control or text-direction characters. */
+function oneLine(text: string): string {
+  const clean = [...text.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, " ")];
+  return clean.length > MAX_LINE
+    ? `${clean.slice(0, MAX_LINE - 1).join("")}…`
+    : clean.join("");
+}
+
+/**
+ * Push the commits the user approved: rebase onto the remote, then push.
+ * Retries the cycle when someone pushed in between, so an ordinary race never
+ * reaches the user. On conflict the repo is deliberately left mid-rebase for
+ * the agent to resolve with local git.
+ *
+ * The rebase runs in the sandbox, so its result is not taken on faith: it
+ * must carry exactly the messages and line changes of the approved commits.
+ */
+export async function pushPending(
+  sb: LedgerSandbox,
+  user: NookUser,
+  approvedSha: string | null,
+  options: SyncOptions = {},
+): Promise<LedgerOutcome> {
+  const refused = await pushPreflight(sb, user);
+  if (refused) {
+    return refused;
+  }
+
+  const before = await headSha(sb);
+  try {
+    return await withForgeRepo(
+      user,
+      async (repo): Promise<LedgerOutcome> => {
+        let tip = await fetchIntoSandbox(sb, repo);
+        const off = await wrongBranch(sb, repo);
+        if (off) {
+          return off;
+        }
+        let sha = await exportFromSandbox(sb, repo, tip);
+        if (!sha) {
+          return ALREADY_SYNCED;
+        }
+        if (await repo.hasMerges(tip, sha)) {
+          return MERGES_PENDING;
+        }
+        if (sha !== approvedSha) {
+          return APPROVAL_STALE;
+        }
+        const approved = await repo.patchText(tip, sha);
+
+        for (let attempt = 0; attempt < PUSH_ATTEMPTS; attempt++) {
+          if (attempt > 0) {
+            tip = await fetchIntoSandbox(sb, repo);
+          }
+          if (!(await repo.isAncestor(tip, sha))) {
+            const conflict = await rebaseOntoRemote(sb, repo);
+            if (conflict) {
+              return conflict;
+            }
+            sha = await exportFromSandbox(sb, repo, tip);
+            if (!sha) {
+              return ALREADY_SYNCED;
+            }
+            if (
+              !(await repo.isAncestor(tip, sha)) ||
+              (await repo.hasMerges(tip, sha)) ||
+              (await repo.patchText(tip, sha)) !== approved
+            ) {
+              return APPROVAL_STALE;
+            }
+          }
+          if (await repo.push(sha)) {
+            // The push landed whatever happens here; a stale tracking ref
+            // only means the next fetch has something to bring.
+            await runGit(sb, `update-ref ${trackingRef(repo)} ${sha}`);
+            return { status: "pushed", sha: sha.slice(0, before.length) };
+          }
+        }
+        throw new GitError("el remoto cambió en cada intento de push");
+      },
+      options,
+    );
+  } catch (err) {
+    if (err instanceof GitError) {
+      return {
+        status: "push_failed",
+        sha: await headSha(sb),
+        detail: firstLines(err.message, 4),
+      };
+    }
+    throw err;
+  }
 }
 
 /**
@@ -326,8 +635,9 @@ export async function pushPending(
  * resolve with local git, same as the push path.
  */
 export async function pullOnly(
-  sb: CommandRunner,
+  sb: LedgerSandbox,
   user: NookUser,
+  options: SyncOptions = {},
 ): Promise<LedgerOutcome> {
   const mismatch = await remoteMismatch(sb, user);
   if (mismatch) {
@@ -335,11 +645,10 @@ export async function pullOnly(
   }
 
   if (await rebaseInProgress(sb)) {
-    return {
-      status: "conflict",
-      files: await unmergedFiles(sb),
-      detail: "hay un rebase en curso de un intento anterior",
-    };
+    return await conflictOutcome(
+      sb,
+      "hay un rebase en curso de un intento anterior",
+    );
   }
 
   const dirty = await relevantDirty(sb);
@@ -352,25 +661,25 @@ export async function pullOnly(
   }
 
   const before = await headSha(sb);
-
-  let pull: GitResult | null = null;
-  await withForgeCredentials(sb as never, user, async () => {
-    pull = await runGit(sb, `${gitAuthFlag()} pull --rebase`);
-  });
-  const result = pull as GitResult | null;
-  if (result?.code !== 0) {
-    const detail = firstLines(
-      result?.stderr || result?.stdout || "el pull no se intentó",
-      4,
+  try {
+    const stopped = await withForgeRepo(
+      user,
+      async (repo) => {
+        await fetchIntoSandbox(sb, repo);
+        return (
+          (await wrongBranch(sb, repo)) ?? (await rebaseOntoRemote(sb, repo))
+        );
+      },
+      options,
     );
-    if (await rebaseInProgress(sb)) {
-      return {
-        status: "conflict",
-        files: await unmergedFiles(sb),
-        detail,
-      };
+    if (stopped) {
+      return stopped;
     }
-    return { status: "pull_failed", detail };
+  } catch (err) {
+    if (err instanceof GitError) {
+      return { status: "pull_failed", detail: firstLines(err.message, 4) };
+    }
+    throw err;
   }
 
   const after = await headSha(sb);
@@ -378,4 +687,71 @@ export async function pullOnly(
     return { status: "clean", reason: "el remoto no trajo nada nuevo" };
   }
   return { status: "pulled", sha: after };
+}
+
+/**
+ * Fresh clone at session start. `origin` keeps the real URL so local git
+ * (`status`, `@{u}`) reads naturally, though the sandbox can never reach it.
+ */
+export async function cloneLedger(
+  sb: LedgerSandbox,
+  user: NookUser,
+  options: SyncOptions = {},
+): Promise<void> {
+  await withForgeRepo(
+    user,
+    async (repo) => {
+      await repo.fetch();
+      const bundle = await repo.exportBundle(null);
+      await withSandboxBundle(sb, async (path) => {
+        await sb.writeBinaryFile({ path, content: bundle });
+        await sb.removePath({ path: REPO, recursive: true, force: true });
+        const clone = await sb.run({
+          command: `${SANDBOX_GIT} clone --quiet --branch ${shellQuote(repo.branch)} ${path} ${REPO}`,
+        });
+        if (clone.exitCode !== 0) {
+          throw new GitError(
+            `ledger: falló el clone: ${firstLines(clone.stderr, 3)}`,
+          );
+        }
+      });
+      await git(sb, `remote set-url origin ${shellQuote(remoteUrl(user))}`);
+    },
+    options,
+  );
+}
+
+/**
+ * Every `uala-id: <id>` tag in the journals at the tip of the remote branch.
+ * Reads the forge directly, so what a sandbox claims to have recorded does
+ * not count until it is pushed.
+ */
+export async function remoteUalaIds(
+  user: NookUser,
+  options: SyncOptions = {},
+): Promise<Set<string>> {
+  try {
+    return await withForgeRepo(
+      user,
+      async (repo) => {
+        const tip = await repo.fetch();
+        // hledger reads tags only inside comments; a value ends at a comma.
+        const found = await repo.grepJournals(tip, ";.*uala-id:");
+        const ids = found.flatMap((line) =>
+          [
+            ...line
+              .slice(line.indexOf(";"))
+              .matchAll(/(?<![\w-])uala-id:([^,]*)/g),
+          ].map((match) => (match[1] ?? "").trim()),
+        );
+        return new Set(ids.filter((id) => id !== ""));
+      },
+      { ...options, depth: 1 },
+    );
+  } catch (err) {
+    if (err instanceof EmptyRemoteError) {
+      return new Set();
+    }
+    throw err;
+  }
 }
