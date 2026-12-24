@@ -25,6 +25,12 @@ const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 /** Largest bundle accepted from the sandbox; a ledger push is a few KB. */
 export const MAX_BUNDLE_BYTES = 20 * 1024 * 1024;
 
+/**
+ * Same limit once unpacked: a few KB of pack can hold gigabytes, which git
+ * would load to diff them.
+ */
+const MAX_UNPACKED_BYTES = 64 * 1024 * 1024;
+
 /** A transaction header in a -U0 diff: `+2026-01-31 …`, or `+01/31 …`. */
 const ADDED_TRANSACTION =
   /^\+(?:\d{4}[-/.])?\d{1,2}[-/.]\d{1,2}(?=[\s=]|$)/gm;
@@ -52,6 +58,8 @@ export type PendingChanges = {
   files: { path: string; added: string; removed: string }[];
   addedTransactions: number;
   removedTransactions: number;
+  /** Journal hunks that touch existing lines, as `-old` / `+new` lines. */
+  rewrittenLines: string[];
 };
 
 export type ForgeRepo = {
@@ -65,8 +73,6 @@ export type ForgeRepo = {
   importBundle(bundle: Uint8Array): Promise<string>;
   isAncestor(ancestor: string, descendant: string): Promise<boolean>;
   hasMerges(base: string, tip: string): Promise<boolean>;
-  /** Messages and exact line changes of base..tip, position-independent. */
-  patchText(base: string, tip: string): Promise<string>;
   pendingChanges(base: string, tip: string): Promise<PendingChanges>;
   /** Fast-forward push of exactly `sha`. False when the remote moved. */
   push(sha: string): Promise<boolean>;
@@ -211,13 +217,25 @@ export async function withForgeRepo<T>(
     return out.stdout;
   };
   const inRepo = (...args: string[]) => ["--git-dir", gitDir, ...args];
+  const unpackedBytes = async (): Promise<number> => {
+    const sizes = await git(
+      inRepo(
+        "cat-file",
+        "--batch-all-objects",
+        // biome-ignore lint/security/noSecrets: a git format string
+        "--batch-check=%(objectsize)",
+        "--unordered",
+      ),
+    );
+    return nonEmptyLines(sizes).reduce((sum, size) => sum + Number(size), 0);
+  };
 
   try {
     await git(["init", "--quiet", "--bare", gitDir]);
 
-    const head = await git(["ls-remote", "--symref", url, "HEAD"], {
-      network: true,
-    });
+    // All refs, not just HEAD: a HEAD that points at a missing branch is not
+    // listed, and must not pass for an empty repo.
+    const head = await git(["ls-remote", "--symref", url], { network: true });
     const branch = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(head)?.[1];
     if (!head.trim()) {
       throw new EmptyRemoteError("el repo remoto está vacío");
@@ -268,9 +286,13 @@ export async function withForgeRepo<T>(
         await git(inRepo("bundle", "verify", "--quiet", file));
         // Unpacked by hand because older gits skip transfer.fsckObjects for
         // bundles. --strict runs fsck and requires every linked object.
+        const before = await unpackedBytes();
         await git(inRepo("index-pack", "--stdin", "--fix-thin", "--strict"), {
           input: pack,
         });
+        if ((await unpackedBytes()) - before > MAX_UNPACKED_BYTES) {
+          throw new GitError("los commits del sandbox son demasiado grandes");
+        }
         const type = await git(inRepo("cat-file", "-t", sha));
         if (type.trim() !== "commit") {
           throw new GitError("el bundle no apunta a un commit");
@@ -293,27 +315,6 @@ export async function withForgeRepo<T>(
           inRepo("rev-list", "--count", "--merges", `${base}..${tip}`),
         );
         return Number(count) > 0;
-      },
-
-      async patchText(base, tip) {
-        const log = await git(
-          inRepo(
-            "log",
-            "--reverse",
-            "--topo-order",
-            "--format=commit%n%an <%ae>%n%B",
-            "--patch",
-            "--unified=0",
-            "--text",
-            "--no-renames",
-            "--full-index",
-            `${base}..${tip}`,
-          ),
-          // Lossless, so two different binaries never compare equal.
-          { encoding: "latin1" },
-        );
-        // A rebase shifts line numbers and blob ids, never the changed lines.
-        return log.replace(/^(?:@@ .*|index [0-9a-f]+\.\..*)$/gm, "@@");
       },
 
       async pendingChanges(base, tip) {
@@ -339,6 +340,7 @@ export async function withForgeRepo<T>(
           }),
           addedTransactions: journals.match(ADDED_TRANSACTION)?.length ?? 0,
           removedTransactions: journals.match(REMOVED_TRANSACTION)?.length ?? 0,
+          rewrittenLines: rewrittenLines(journals),
         };
       },
 
@@ -377,6 +379,27 @@ export async function withForgeRepo<T>(
 
 function nonEmptyLines(text: string): string[] {
   return text.split("\n").filter((line) => line.trim());
+}
+
+/** The hunks of a -U0 diff that remove or change something. */
+function rewrittenLines(diff: string): string[] {
+  const found: string[] = [];
+  let hunk: string[] | null = null;
+  const flush = () => {
+    if (hunk?.some((line) => line.startsWith("-"))) {
+      found.push(...hunk);
+    }
+  };
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("@@") || line.startsWith("diff --git ")) {
+      flush();
+      hunk = line.startsWith("@@") ? [] : null;
+    } else if (/^[+-]/.test(line)) {
+      hunk?.push(line);
+    }
+  }
+  flush();
+  return found;
 }
 
 /**

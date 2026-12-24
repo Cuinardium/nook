@@ -4,10 +4,11 @@
  * and /tmp paths into that directory.
  */
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { type LedgerSandbox, REPO } from "./ledger-repo.ts";
 import type { NookUser } from "./users.ts";
@@ -96,11 +97,28 @@ export async function createForge(
     cleanup: () => rm(base, { recursive: true, force: true }),
 
     sandbox: {
-      async run({ command }) {
+      async spawn({ command }) {
         forge.commands.push(command);
-        const out = await exec("bash", ["-c", inside(command)], root);
-        await forge.afterRun(command);
-        return out;
+        const child = spawn("bash", ["-c", inside(command)], {
+          cwd: root,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const exited = new Promise<number>((resolve) => {
+          child.on("close", (code) => resolve(code ?? 1));
+        });
+        return {
+          stdout: Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+          stderr: Readable.toWeb(child.stderr) as ReadableStream<Uint8Array>,
+          async wait() {
+            const exitCode = await exited;
+            await forge.afterRun(command);
+            return { exitCode };
+          },
+          async kill() {
+            child.kill("SIGKILL");
+          },
+        };
       },
       async readFile({ path }): Promise<ReadableStream<Uint8Array>> {
         const bytes: Buffer = forge.onContent(await readFile(inside(path)));

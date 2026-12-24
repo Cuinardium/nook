@@ -44,8 +44,8 @@ async function record(what: string, file = "enero.journal") {
 
 /** The whole user-visible flow: the card, then the approved call. */
 async function approveAndPush(): Promise<LedgerOutcome> {
-  const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
-  return await pushPending(forge.sandbox, forge.user, sha, FILES);
+  const { approval } = await previewPush(forge.sandbox, forge.user, FILES);
+  return await pushPending(forge.sandbox, forge.user, approval, FILES);
 }
 
 const pull = () => pullOnly(forge.sandbox, forge.user, FILES);
@@ -112,50 +112,67 @@ describe("pushPending", () => {
     );
   });
 
-  it("keeps the approval when the remote moves after the card", async () => {
+  it("asks again when the remote moves after the card", async () => {
     await clone();
     await record("Café");
-    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    const { approval } = await previewPush(forge.sandbox, forge.user, FILES);
     await forge.commitRemote("otro.journal", tx("11", "Remoto"));
+    const before = await remoteTip();
 
-    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+    const out = await pushPending(forge.sandbox, forge.user, approval, FILES);
 
-    assert.equal(out.status, "pushed");
+    assert.match(out.status === "blocked" ? out.reason : "", /remoto cambió/);
+    assert.equal(await remoteTip(), before);
+    assert.equal((await approveAndPush()).status, "pushed");
   });
 
-  it("retries when the remote moves between the fetch and the push", async () => {
+  it("asks again when the remote moves between the fetch and the push", async () => {
     await clone();
     await record("Café");
-    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    const { approval } = await previewPush(forge.sandbox, forge.user, FILES);
     // The bundle leaves the sandbox after the fetch and before the push.
-    let races = 0;
-    forge.onRead = async () => {
-      if (races++ === 0) {
-        await forge.commitRemote("otro.journal", tx("11", "Remoto"));
-      }
-    };
+    forge.onRead = () => forge.commitRemote("otro.journal", tx("11", "Remoto"));
 
-    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+    const out = await pushPending(forge.sandbox, forge.user, approval, FILES);
 
-    assert.equal(out.status, "pushed");
-    assert.equal(races, 2);
-    assert.equal(await remoteTip(), await forge.sb("git rev-parse HEAD"));
+    assert.match(out.status === "blocked" ? out.reason : "", /remoto cambió/);
   });
 
-  it("gives up on a remote that never stops moving", async () => {
+  it("does not bring back commits the remote dropped after the card", async () => {
+    await forge.commitRemote("secreto.txt", "x\n");
     await clone();
     await record("Café");
-    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
-    let races = 0;
-    forge.onRead = async () => {
-      races++;
-      await forge.commitRemote(`r${races}.journal`, tx("11", "Remoto"));
-    };
+    const { approval } = await previewPush(forge.sandbox, forge.user, FILES);
+    await forge.remote("update-ref", "refs/heads/libro", "libro~1");
+    const before = await remoteTip();
 
-    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+    const out = await pushPending(forge.sandbox, forge.user, approval, FILES);
 
-    assert.equal(out.status, "push_failed");
-    assert.equal(races, 3);
+    assert.equal(out.status, "blocked");
+    assert.equal(await remoteTip(), before);
+  });
+
+  it("blocks on staged changes", async () => {
+    await clone();
+    await record("Café");
+    await appendFile(join(forge.ledger, "main.journal"), "; sucio\n");
+    await forge.sb("git add -A");
+    assert.equal((await approveAndPush()).status, "blocked");
+    assert.equal((await pull()).status, "blocked");
+  });
+
+  it("reports price caches that clash with the remote", async () => {
+    await forge.commitRemote("precios/dolares.journal", "P viejo\n");
+    await clone();
+    await writeFile(join(forge.ledger, "precios/dolares.journal"), "P local\n");
+    await forge.commitRemote("precios/dolares.journal", "P remoto\n");
+
+    const out = await pull();
+
+    assert.deepEqual(out.status === "blocked" && out.files, [
+      "precios/dolares.journal",
+    ]);
+    assert.equal((await pull()).status, "blocked");
   });
 
   it("leaves a conflict mid-rebase, then pushes once it is resolved", async () => {
@@ -203,10 +220,10 @@ describe("pushPending", () => {
     await clone();
     await record("Café");
     const before = await remoteTip();
-    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    const { approval } = await previewPush(forge.sandbox, forge.user, FILES);
     await record("Colado");
 
-    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+    const out = await pushPending(forge.sandbox, forge.user, approval, FILES);
 
     assert.equal(out.status, "blocked");
     assert.equal(await remoteTip(), before);
@@ -239,10 +256,10 @@ describe("pushPending", () => {
   it("keeps the commits local when the forge is unreachable", async () => {
     await clone();
     await record("Café");
-    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    const { approval } = await previewPush(forge.sandbox, forge.user, FILES);
     await rm(forge.remoteDir, { recursive: true });
 
-    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+    const out = await pushPending(forge.sandbox, forge.user, approval, FILES);
 
     assert.equal(out.status, "push_failed");
     assert.equal(await forge.sb("git log -1 --format=%s"), "Café");
@@ -250,25 +267,34 @@ describe("pushPending", () => {
 });
 
 describe("a hostile sandbox", () => {
-  it("cannot swap the commits while rebasing them", async () => {
+  it("cannot swap the commits between the card and the push", async () => {
     await clone();
     await record("Café");
-    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
     await forge.commitRemote("otro.journal", tx("11", "Remoto"));
+    const { approval } = await previewPush(forge.sandbox, forge.user, FILES);
     const before = await remoteTip();
-    // A background process amending right after nook's rebase.
-    forge.afterRun = async (command) => {
-      if (command.includes(" rebase ")) {
-        await forge.sb(
-          "sed -i 's/\\$10/$99/' enero.journal && git commit -qa --amend --no-edit",
-        );
-      }
-    };
+    await forge.sb(
+      "sed -i 's/\\$10/$99/' enero.journal && git commit -qa --amend --no-edit",
+    );
 
-    const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+    const out = await pushPending(forge.sandbox, forge.user, approval, FILES);
 
     assert.equal(out.status, "blocked");
     assert.equal(await remoteTip(), before);
+  });
+
+  it("cannot make the runtime unpack something huge", async () => {
+    await clone();
+    await forge.sb(
+      "head -c 80000000 /dev/zero > z.journal && git add -A && git commit -qm z",
+    );
+    const { approval, summary } = await previewPush(
+      forge.sandbox,
+      forge.user,
+      FILES,
+    );
+    assert.equal(approval, null);
+    assert.match(summary, /No pude leer/);
   });
 
   it("gains nothing from hooks, helpers or URL rewrites", async () => {
@@ -322,7 +348,7 @@ describe("a hostile sandbox", () => {
   it("cannot rewrite history or feed a broken bundle", async () => {
     await clone();
     await record("Café");
-    const { sha } = await previewPush(forge.sandbox, forge.user, FILES);
+    const { approval } = await previewPush(forge.sandbox, forge.user, FILES);
     const before = await remoteTip();
     const good = forge.onContent;
 
@@ -337,7 +363,7 @@ describe("a hostile sandbox", () => {
         ),
     ]) {
       forge.onContent = forged;
-      const out = await pushPending(forge.sandbox, forge.user, sha, FILES);
+      const out = await pushPending(forge.sandbox, forge.user, approval, FILES);
       assert.equal(out.status, "push_failed");
     }
     assert.equal(await remoteTip(), before);
@@ -399,13 +425,16 @@ describe("previewPush", () => {
     await record("Café");
     await record("Pan");
 
-    const { sha, summary } = await previewPush(
+    const { approval, summary } = await previewPush(
       forge.sandbox,
       forge.user,
       FILES,
     );
 
-    assert.equal(sha, await forge.sb("git rev-parse HEAD"));
+    assert.deepEqual(approval, {
+      sha: await forge.sb("git rev-parse HEAD"),
+      base: await remoteTip(),
+    });
     assert.equal(
       summary,
       "2 commits, 2 transacciones nuevas\n\n• Café\n• Pan\n\nenero.journal (+8 -0)",
@@ -423,14 +452,28 @@ describe("previewPush", () => {
     assert.match(summary, /enero\.journal \(\+4 -0\)/);
   });
 
+  it("shows what happens to existing lines", async () => {
+    await forge.commitRemote("viejo.journal", tx("09", "Alquiler"));
+    await clone();
+    await forge.sb(
+      "sed -i 's/\\$10/$999999/' viejo.journal && git rm -q main.journal && for i in 1 2 3 4 5 6 7 8 9; do echo x > a$i.txt; done && git add -A && git commit -qm x",
+    );
+
+    const { summary } = await previewPush(forge.sandbox, forge.user, FILES);
+
+    assert.match(summary, /main\.journal \(\+0 -1\)/);
+    assert.match(summary, /^- +gastos:varios +\$10$/m);
+    assert.match(summary, /^\+ +gastos:varios +\$999999$/m);
+  });
+
   it("says why there is nothing to approve", async () => {
     await clone();
-    const { sha, summary } = await previewPush(
+    const { approval, summary } = await previewPush(
       forge.sandbox,
       forge.user,
       FILES,
     );
-    assert.equal(sha, null);
+    assert.equal(approval, null);
     assert.match(summary, /ya está sincronizado/);
   });
 
@@ -447,9 +490,10 @@ describe("previewPush", () => {
       })),
       addedTransactions: 0,
       removedTransactions: 3,
+      rewrittenLines: Array.from({ length: 50 }, () => `-${"z".repeat(500)}`),
     });
 
-    assert.ok(summary.length < 2000);
+    assert.ok(summary.length < 3000);
     assert.ok(!summary.includes("\u202E") && !summary.includes("\u0007"));
     assert.match(summary, /… y 42 más/);
     assert.match(summary, /3 transacciones quitadas o cambiadas/);
@@ -471,6 +515,11 @@ describe("remoteUalaIds", () => {
       await remoteUalaIds(forge.user, FILES),
       new Set(["abc-1", "key|2026-01-01|10.5"]),
     );
+  });
+
+  it("fails when HEAD points at a missing branch", async () => {
+    await forge.remote("symbolic-ref", "HEAD", "refs/heads/falta");
+    await assert.rejects(remoteUalaIds(forge.user, FILES), /rama por defecto/);
   });
 
   it("is empty for a remote without tags or commits", async () => {

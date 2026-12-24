@@ -168,7 +168,8 @@ remoto hay dos tools:
 - `push` — pide aprobación al usuario con una tarjeta que resume los commits, las
   transacciones y los archivos; no preguntes aparte "¿pusheo?". Rebasea tus
   commits sobre el remoto y los pushea. La aprobación vale solo para esos
-  commits: si cambian después de llamarla, hay que llamarla y aprobarla de nuevo.
+  commits y ese remoto: si algo cambia después, no pushea nada y hay que llamarla
+  y aprobarla de nuevo.
   Frena si `origin` no apunta al repo del usuario: nunca cambies el remote ni
   pongas credenciales a mano.
 - `pull` — no pushea; trae el remoto y rebasea para que analices lo que se

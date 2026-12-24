@@ -5,6 +5,7 @@ import {
   ledgerModelOutput,
   outcomeSchema,
   previewPush,
+  type PushApproval,
   pushPending,
   type LedgerOutcome,
 } from "../lib/ledger-repo.ts";
@@ -17,13 +18,19 @@ import { resolveToolUser, telegramUserIdOf } from "../lib/caller.ts";
  * `bash`; this tool rebases onto the remote and pushes, from the app runtime.
  *
  * The approval card describes the commits as the runtime read them, and the
- * approval is good for that exact commit: `execute` refuses if HEAD changed.
+ * approval is good for that exact commit: `execute` refuses if HEAD or the
+ * remote changed.
  */
 
-/** Commit shown on the last card. Durable, since an approval can take days. */
-const shownOnCard = defineState(
-  "nook.push-approval",
-  (): { callId: string; sha: string | null } | null => null,
+/**
+ * What each call's card showed. Durable, since an approval can take days. By
+ * call, because a step can open several cards at once: with a single slot, one
+ * card's approval would be good for whatever is there when it is settled.
+ * Entries are never dropped, or a call could be described again after its card.
+ */
+const shownOnCards = defineState(
+  "nook.push-approvals",
+  (): Record<string, PushApproval | null> => ({}),
 );
 
 /**
@@ -66,28 +73,28 @@ export default defineTool({
   outputSchema,
   toModelOutput: ledgerModelOutput,
   approval: {
-    // Asks whenever something could be pushed. With no sha there is nothing to
-    // approve, and `pushPending` pushes nothing without an approved sha, so
+    // Asks whenever something could be pushed. With no commit there is nothing to
+    // approve, and `pushPending` pushes nothing without an approval, so
     // `execute` may go ahead and report why. eve runs this again once approved,
     // before `execute`: the card is already settled then, so what it showed
     // must stay as it was.
     request: async (ctx) => {
-      const shown = shownOnCard.get();
-      let sha = shown?.sha ?? null;
-      if (shown?.callId !== ctx.callId) {
+      let approval = shownOnCards.get()[ctx.callId];
+      if (approval === undefined) {
         const user = resolveToolUser(
           "push",
           ctx.session.auth.current,
           sessionOwner.get(),
         );
         const preview = await previewPush(await ctx.getSandbox(), user);
-        shownOnCard.update(() => ({ callId: ctx.callId, sha: preview.sha }));
-        sha = preview.sha;
-        if (sha) {
+        approval = preview.approval;
+        const shown = approval;
+        shownOnCards.update((all) => ({ ...all, [ctx.callId]: shown }));
+        if (approval) {
           cardText.set(ctx.callId, preview.summary);
         }
       }
-      return sha ? "user-approval" : "not-applicable";
+      return approval ? "user-approval" : "not-applicable";
     },
     prompt: ({ callId }) => {
       const summary = cardText.get(callId);
@@ -119,8 +126,7 @@ export default defineTool({
     );
 
     const sb = await ctx.getSandbox();
-    const shown = shownOnCard.get();
-    const approvedSha = shown?.callId === ctx.callId ? shown.sha : null;
-    return await pushPending(sb, user, approvedSha);
+    const approval = shownOnCards.get()[ctx.callId] ?? null;
+    return await pushPending(sb, user, approval);
   },
 });

@@ -33,6 +33,7 @@ import {
   remoteUrl,
   withForgeRepo,
 } from "./forge.ts";
+import { runBounded, SandboxRunError } from "./sandbox-run.ts";
 import type { NookUser } from "./users.ts";
 
 export const REPO = "/workspace/ledger";
@@ -48,9 +49,13 @@ function isIgnoredDirtyPath(path: string): boolean {
 }
 
 function isRelevantDirtyLine(line: string): boolean {
-  // porcelain: XY<space>path[ -> orig] ; worktree column is line[1]
-  if (line.length < 3 || line[1] === " ") {
+  // porcelain: XY<space>path[ -> orig]. Staged changes count too: a rebase
+  // would stash them. Unmerged paths count wherever they are.
+  if (line.length < 3) {
     return false;
+  }
+  if (/^(?:U.|.U|AA|DD)/.test(line)) {
+    return true;
   }
   const raw = line.slice(3).trim();
   // Handle renames: "R  old -> new" — check the destination.
@@ -60,9 +65,6 @@ function isRelevantDirtyLine(line: string): boolean {
     path.startsWith('"') && path.endsWith('"') ? path.slice(1, -1) : path;
   return !isIgnoredDirtyPath(unquoted);
 }
-
-/** Rebase+push cycles before giving up on a remote that keeps moving. */
-const PUSH_ATTEMPTS = 3;
 
 export const outcomeSchema = z.discriminatedUnion("status", [
   /** Pending commits were rebased onto the remote and pushed. */
@@ -150,7 +152,7 @@ function nextStepFor(outcome: LedgerOutcome): string | undefined {
 /** The slice of a sandbox session this module needs. */
 export type LedgerSandbox = Pick<
   SandboxSession,
-  "run" | "readFile" | "writeBinaryFile" | "removePath"
+  "spawn" | "readFile" | "writeBinaryFile" | "removePath"
 >;
 
 type SyncOptions = { transport?: GitTransport };
@@ -166,7 +168,7 @@ const SANDBOX_GIT = "git -c core.hooksPath=/dev/null -c core.fsmonitor=false";
 const BUNDLE_READ_TIMEOUT_MS = 60_000;
 
 async function runGit(sb: LedgerSandbox, args: string): Promise<GitResult> {
-  const res = await sb.run({ command: `${SANDBOX_GIT} -C ${REPO} ${args}` });
+  const res = await runBounded(sb, `${SANDBOX_GIT} -C ${REPO} ${args}`);
   return { stdout: res.stdout, stderr: res.stderr, code: res.exitCode };
 }
 
@@ -179,6 +181,22 @@ async function git(sb: LedgerSandbox, args: string): Promise<string> {
     );
   }
   return res.stdout;
+}
+
+function isGitFailure(err: unknown): err is Error {
+  return err instanceof GitError || err instanceof SandboxRunError;
+}
+
+/** Rebasing would flatten them silently, dropping how they were resolved. */
+async function hasLocalMerges(
+  sb: LedgerSandbox,
+  repo: ForgeRepo,
+): Promise<boolean> {
+  const count = await git(
+    sb,
+    `rev-list --count --merges ${trackingRef(repo)}..HEAD`,
+  );
+  return count.trim() !== "0";
 }
 
 /** Branch names come from the remote and may hold shell metacharacters. */
@@ -230,9 +248,10 @@ async function relevantDirty(sb: LedgerSandbox): Promise<string[]> {
 }
 
 async function rebaseInProgress(sb: LedgerSandbox): Promise<boolean> {
-  const probe = await sb.run({
-    command: `test -d ${REPO}/.git/rebase-merge -o -d ${REPO}/.git/rebase-apply`,
-  });
+  const probe = await runBounded(
+    sb,
+    `test -d ${REPO}/.git/rebase-merge -o -d ${REPO}/.git/rebase-apply`,
+  );
   return probe.exitCode === 0;
 }
 
@@ -346,7 +365,7 @@ async function wrongBranch(
   };
 }
 
-/** Rebases HEAD onto the tracking ref. Returns an outcome only on conflict. */
+/** Rebases HEAD onto the tracking ref. Returns an outcome only if it needs a hand. */
 async function rebaseOntoRemote(
   sb: LedgerSandbox,
   repo: ForgeRepo,
@@ -360,7 +379,18 @@ async function rebaseOntoRemote(
   // this far is ignorable (price caches), so stashing it around is safe.
   const rebase = await runGit(sb, `rebase --fork-point --autostash ${upstream}`);
   if (rebase.code === 0) {
-    return null;
+    // git exits 0 even when the stashed changes do not apply cleanly.
+    const files = lines(
+      (await runGit(sb, "diff --name-only --diff-filter=U")).stdout,
+    );
+    return files.length === 0
+      ? null
+      : {
+          status: "blocked",
+          reason:
+            "el rebase terminó, pero los cambios locales sin commitear chocan con el remoto; resolvé los marcadores (la copia quedó en `git stash`) y volvé a llamar",
+          files,
+        };
   }
   const detail = firstLines(rebase.stderr || rebase.stdout, 4);
   if (await rebaseInProgress(sb)) {
@@ -399,6 +429,14 @@ async function pushPreflight(
     return { status: "blocked", reason: mismatch, files: [] };
   }
 
+  // First: the unresolved files of a rebase would also read as dirty.
+  if (await rebaseInProgress(sb)) {
+    return await conflictOutcome(
+      sb,
+      "hay un rebase en curso de un intento anterior",
+    );
+  }
+
   const dirty = await relevantDirty(sb);
   if (dirty.length > 0) {
     return {
@@ -406,13 +444,6 @@ async function pushPreflight(
       reason: "hay cambios sin commitear; commitealos con git antes de pushear",
       files: dirty,
     };
-  }
-
-  if (await rebaseInProgress(sb)) {
-    return await conflictOutcome(
-      sb,
-      "hay un rebase en curso de un intento anterior",
-    );
   }
 
   if ((await aheadCount(sb)) === 0) {
@@ -440,13 +471,26 @@ const APPROVAL_STALE: LedgerOutcome = {
   files: [],
 };
 
-/** What the approval card shows, and the commit an approval is good for. */
-export type PushPreview = { sha: string | null; summary: string };
+const REMOTE_MOVED: LedgerOutcome = {
+  status: "blocked",
+  reason:
+    "el remoto cambió desde que el usuario aprobó, así que no se pusheó nada; volvé a llamar `push` para pedir otra aprobación",
+  files: [],
+};
+
+/** The commit a card described, and the remote tip it was compared with. */
+export type PushApproval = { sha: string; base: string };
+
+/** What the approval card shows, and what an approval of it is good for. */
+export type PushPreview = { approval: PushApproval | null; summary: string };
 
 /**
- * Describes the pending commits for the approval card. Computed from the
- * bundle, in the runtime: the sandbox cannot misreport what it holds. A null
- * sha means nothing can be pushed; `pushPending` will then say why.
+ * Rebases the pending commits onto the remote and describes them for the
+ * approval card. Computed from the bundle, in the runtime: the sandbox cannot
+ * misreport what it holds. Rebasing first means the card shows the very commit
+ * that will land. A null approval means nothing can be pushed; `pushPending`
+ * will then say why. On conflict the repo is deliberately left mid-rebase for
+ * the agent to resolve with local git.
  */
 export async function previewPush(
   sb: LedgerSandbox,
@@ -454,7 +498,7 @@ export async function previewPush(
   options: SyncOptions = {},
 ): Promise<PushPreview> {
   const nothing = (outcome: LedgerOutcome): PushPreview => ({
-    sha: null,
+    approval: null,
     summary: `No hay nada listo para pushear: ${"reason" in outcome ? outcome.reason : "hay un rebase en curso"}.`,
   });
   try {
@@ -470,6 +514,13 @@ export async function previewPush(
         if (off) {
           return nothing(off);
         }
+        if (await hasLocalMerges(sb, repo)) {
+          return nothing(MERGES_PENDING);
+        }
+        const stopped = await rebaseOntoRemote(sb, repo);
+        if (stopped) {
+          return nothing(stopped);
+        }
         const sha = await exportFromSandbox(sb, repo, tip);
         if (!sha) {
           return nothing(ALREADY_SYNCED);
@@ -477,14 +528,17 @@ export async function previewPush(
         if (await repo.hasMerges(tip, sha)) {
           return nothing(MERGES_PENDING);
         }
-        return { sha, summary: pushSummary(await repo.pendingChanges(tip, sha)) };
+        if (!(await repo.isAncestor(tip, sha))) {
+          return nothing(APPROVAL_STALE);
+        }
+        return { approval: { sha, base: tip }, summary: pushSummary(await repo.pendingChanges(tip, sha)) };
       },
       options,
     );
   } catch (err) {
-    if (err instanceof GitError) {
+    if (isGitFailure(err)) {
       return {
-        sha: null,
+        approval: null,
         summary: "No pude leer los commits pendientes, así que no voy a pushear.",
       };
     }
@@ -497,7 +551,11 @@ const MAX_LISTED = 8;
 const MAX_LINE = 80;
 
 export function pushSummary(changes: PendingChanges): string {
-  const { commits, files, addedTransactions, removedTransactions } = changes;
+  const { commits, addedTransactions, removedTransactions } = changes;
+  // Files that lose something first, so a long list cannot push them out.
+  const files = [...changes.files].sort(
+    (a, b) => Number(a.removed === "0") - Number(b.removed === "0"),
+  );
   const counts = [
     plural(commits.length, "commit", "commits"),
     plural(addedTransactions, "transacción nueva", "transacciones nuevas"),
@@ -519,6 +577,13 @@ export function pushSummary(changes: PendingChanges): string {
     ...listed(
       files.map((f) => `${oneLine(f.path)} (+${f.added} -${f.removed})`),
     ),
+    ...(changes.rewrittenLines.length > 0
+      ? [
+          "",
+          "Cambia líneas que ya estaban:",
+          ...listed(changes.rewrittenLines.map(oneLine)),
+        ]
+      : []),
   ].join("\n");
 }
 
@@ -542,18 +607,14 @@ function oneLine(text: string): string {
 }
 
 /**
- * Push the commits the user approved: rebase onto the remote, then push.
- * Retries the cycle when someone pushed in between, so an ordinary race never
- * reaches the user. On conflict the repo is deliberately left mid-rebase for
- * the agent to resolve with local git.
- *
- * The rebase runs in the sandbox, so its result is not taken on faith: it
- * must carry exactly the messages and line changes of the approved commits.
+ * Push exactly the commit the user approved, onto exactly the remote tip its
+ * card was compared with. If either changed, nothing is pushed: the next call
+ * rebases and shows a new card.
  */
 export async function pushPending(
   sb: LedgerSandbox,
   user: NookUser,
-  approvedSha: string | null,
+  approval: PushApproval | null,
   options: SyncOptions = {},
 ): Promise<LedgerOutcome> {
   const refused = await pushPreflight(sb, user);
@@ -566,60 +627,38 @@ export async function pushPending(
     return await withForgeRepo(
       user,
       async (repo): Promise<LedgerOutcome> => {
-        let tip = await fetchIntoSandbox(sb, repo);
+        const tip = await fetchIntoSandbox(sb, repo);
         const off = await wrongBranch(sb, repo);
         if (off) {
           return off;
         }
-        let sha = await exportFromSandbox(sb, repo, tip);
+        const sha = await exportFromSandbox(sb, repo, tip);
         if (!sha) {
           return ALREADY_SYNCED;
         }
         if (await repo.hasMerges(tip, sha)) {
           return MERGES_PENDING;
         }
-        if (sha !== approvedSha) {
+        if (sha !== approval?.sha) {
           return APPROVAL_STALE;
         }
-        const approved = await repo.patchText(tip, sha);
-
-        for (let attempt = 0; attempt < PUSH_ATTEMPTS; attempt++) {
-          if (attempt > 0) {
-            tip = await fetchIntoSandbox(sb, repo);
-          }
-          if (!(await repo.isAncestor(tip, sha))) {
-            const conflict = await rebaseOntoRemote(sb, repo);
-            if (conflict) {
-              return conflict;
-            }
-            sha = await exportFromSandbox(sb, repo, tip);
-            if (!sha) {
-              return ALREADY_SYNCED;
-            }
-            if (
-              !(await repo.isAncestor(tip, sha)) ||
-              (await repo.hasMerges(tip, sha)) ||
-              (await repo.patchText(tip, sha)) !== approved
-            ) {
-              return APPROVAL_STALE;
-            }
-          }
-          if (await repo.push(sha)) {
-            // The push landed whatever happens here; a stale tracking ref
-            // only means the next fetch has something to bring.
-            await runGit(sb, `update-ref ${trackingRef(repo)} ${sha}`);
-            return { status: "pushed", sha: sha.slice(0, before.length) };
-          }
+        if (tip !== approval.base || !(await repo.push(sha))) {
+          return REMOTE_MOVED;
         }
-        throw new GitError("el remoto cambió en cada intento de push");
+        // The push landed whatever happens here; a stale tracking ref only
+        // means the next fetch has something to bring.
+        await runGit(sb, `update-ref ${trackingRef(repo)} ${sha}`).catch(
+          () => undefined,
+        );
+        return { status: "pushed", sha: sha.slice(0, before.length) };
       },
       options,
     );
   } catch (err) {
-    if (err instanceof GitError) {
+    if (isGitFailure(err)) {
       return {
         status: "push_failed",
-        sha: await headSha(sb),
+        sha: before,
         detail: firstLines(err.message, 4),
       };
     }
@@ -676,7 +715,7 @@ export async function pullOnly(
       return stopped;
     }
   } catch (err) {
-    if (err instanceof GitError) {
+    if (isGitFailure(err)) {
       return { status: "pull_failed", detail: firstLines(err.message, 4) };
     }
     throw err;
@@ -706,9 +745,10 @@ export async function cloneLedger(
       await withSandboxBundle(sb, async (path) => {
         await sb.writeBinaryFile({ path, content: bundle });
         await sb.removePath({ path: REPO, recursive: true, force: true });
-        const clone = await sb.run({
-          command: `${SANDBOX_GIT} clone --quiet --branch ${shellQuote(repo.branch)} ${path} ${REPO}`,
-        });
+        const clone = await runBounded(
+          sb,
+          `${SANDBOX_GIT} clone --quiet --branch ${shellQuote(repo.branch)} ${path} ${REPO}`,
+        );
         if (clone.exitCode !== 0) {
           throw new GitError(
             `ledger: falló el clone: ${firstLines(clone.stderr, 3)}`,
