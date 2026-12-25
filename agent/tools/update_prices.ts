@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getConfig } from "../lib/config";
 import { fetchJsonWithRetry } from "../lib/fetch-retry";
 import type { LogFields } from "../lib/log";
+import { runBounded } from "../lib/sandbox-run.ts";
 
 const outputSchema = z.discriminatedUnion("updated", [
   z.object({
@@ -53,11 +54,11 @@ export default defineTool({
     const sb = await ctx.getSandbox();
 
     // Only journals that include precios/ need the file at all.
-    const includes = await sb.run({
-      command:
-        "cd /workspace/ledger && ls *.journal >/dev/null 2>&1 && " +
+    const includes = await runBounded(
+      sb,
+      "cd /workspace/ledger && ls *.journal >/dev/null 2>&1 && " +
         "grep -l '^include precios/' *.journal || true",
-    });
+    );
     if (!includes.stdout.trim()) {
       return {
         updated: false,
@@ -90,7 +91,7 @@ export default defineTool({
       `P ${date} ARS 1 $`,
     ];
 
-    await sb.run({ command: "mkdir -p /workspace/ledger/precios" });
+    await runBounded(sb, "mkdir -p /workspace/ledger/precios");
     await sb.writeTextFile({
       path: "/workspace/ledger/precios/dolares.journal",
       content: `${lines.join("\n")}\n`,

@@ -1,36 +1,23 @@
 import { defineSchedule } from "eve/schedules";
+import { sessions } from "eve/server";
 import telegram from "../channels/telegram";
 import { telegramAuthForUser } from "../lib/caller";
+import { remoteUalaIds } from "../lib/ledger-repo";
 import { log } from "../lib/log";
-import {
-  buildUalaCronPrompt,
-  detectNewUalaTransactions,
-  ualaBatchIdempotencyKey,
-  type UalaSource,
-} from "../lib/uala-sync";
-import {
-  hasActiveConnection,
-  recordSeenKeys,
-  setSyncPolled,
-} from "../lib/uala-store";
+import { syncUsers } from "../lib/uala/delivery";
+import { notifyTelegram } from "../lib/uala/notify";
 import { getUsers } from "../lib/users";
-
-const MAX_BATCH = 25;
-const CRON = "*/15 * * * *";
-const TIMEZONE = "America/Argentina/Buenos_Aires";
 
 let running = false;
 
 /**
- * Polls Ualá every 15 minutes for users with an active connection. On the
- * first poll of each source it records a baseline without notifying. When new
- * transactions appear, it starts a Telegram turn for that user with the
- * movements as source material; the agent writes uncommitted journal entries
- * and replies in the chat. Only a successful send marks the keys as seen.
+ * Polls Ualá every 15 minutes and hands new movements to the user's Telegram
+ * session, whose agent writes uncommitted entries. The rules on when to send,
+ * wait, resend or give up live in lib/uala/delivery.ts.
  */
 export default defineSchedule({
-  cron: CRON,
-  timezone: TIMEZONE,
+  cron: "*/15 * * * *",
+  timezone: "America/Argentina/Buenos_Aires",
   async run({ to }) {
     if (running) {
       log.warn({ event: "uala.sync.skipped_overlap" });
@@ -38,68 +25,21 @@ export default defineSchedule({
     }
     running = true;
     try {
-      const users = getUsers().filter((user) =>
-        hasActiveConnection(user.principalId),
-      );
-      for (const user of users) {
-        try {
-          const result = await detectNewUalaTransactions(user.principalId);
-          for (const source of result.sources) {
-            if (source.error) {
-              log.warn({
-                event: "uala.sync.source_error",
-                principalId: user.principalId,
-                source: source.source,
-                msg: source.error.slice(0, 300),
-              });
-            }
-          }
-          if (result.newTransactions.length === 0) {
-            continue;
-          }
-          const batch = result.newTransactions.slice(0, MAX_BATCH);
-          const auth = telegramAuthForUser(user.telegramUserId);
-          const idempotencyKey = ualaBatchIdempotencyKey(
-            user.principalId,
-            batch,
-          );
-          try {
-            await to(telegram, { chatId: user.telegramUserId }).send(
-              buildUalaCronPrompt(batch),
-              { auth, idempotencyKey },
-            );
-          } catch (sendErr) {
-            const message =
-              sendErr instanceof Error ? sendErr.message : String(sendErr);
-            for (const source of new Set(batch.map((tx) => tx.source))) {
-              setSyncPolled(user.principalId, source, message.slice(0, 500));
-            }
-            throw sendErr;
-          }
-          const bySource = new Map<UalaSource, string[]>();
-          for (const tx of batch) {
-            const keys = bySource.get(tx.source) ?? [];
-            keys.push(tx.key);
-            bySource.set(tx.source, keys);
-          }
-          for (const [source, keys] of bySource) {
-            recordSeenKeys(user.principalId, source, keys);
-          }
-          log.info({
-            event: "uala.sync.notified",
-            principalId: user.principalId,
-            count: batch.length,
-            deferred: result.newTransactions.length - batch.length,
-          });
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          log.error({
-            event: "uala.sync.failed",
-            principalId: user.principalId,
-            msg: message,
-          });
-        }
-      }
+      await syncUsers(getUsers(), {
+        send: (user, prompt, idempotencyKey) =>
+          to(telegram, { chatId: user.telegramUserId }).send(prompt, {
+            auth: telegramAuthForUser(user.telegramUserId),
+            idempotencyKey,
+            // A turn that started just after the check is not steered.
+            turnPolicy: "queue",
+          }),
+        notify: (user, text) => notifyTelegram(user.telegramUserId, text),
+        readSession: (sessionId, startIndex, signal) =>
+          sessions
+            .attach(sessionId)
+            .stream({ startIndex, follow: false, signal }),
+        remoteUalaIds: (user) => remoteUalaIds(user),
+      });
     } finally {
       running = false;
     }

@@ -7,6 +7,7 @@ import {
 } from "eve/channels/telegram";
 import { getUserByTelegramId } from "../lib/users";
 import { log } from "../lib/log";
+import { withoutLinkPreviews } from "../lib/telegram-fetch";
 
 // Telegram's `typing` chat action expires after ~5s, so while tool calls run we
 // refresh it on an interval. Keyed by chat id because one process can serve
@@ -100,6 +101,7 @@ function replyText(
 }
 
 export default telegramChannel({
+  api: { fetch: withoutLinkPreviews(fetch) },
   uploadPolicy: {
     allowedMediaTypes: ["image/*", "application/pdf"],
     maxBytes: 10 * 1024 * 1024,

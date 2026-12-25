@@ -10,6 +10,9 @@
  *         (--token TOKEN | --token-env NAME)
  *   remove <principalId>
  *
+ * remove also revokes the user's Ualá connection (best effort; needs network
+ * and NOOK_TOKEN_KEY) and always deletes the bank data stored locally.
+ *
  * Tokens passed here are stored in the database (chmod 600 the file / volume).
  * Never paste tokens into a Telegram conversation: chat content lands in the
  * durable event stream.
@@ -18,10 +21,11 @@ import {
   addUser,
   forgeUsernameOf,
   getUsers,
-  removeUser,
+  removeUserWithBankData,
   type ForgeKind,
   type NookUser,
 } from "../agent/lib/users.ts";
+import { revokeUalaConnection } from "../agent/lib/uala/oauth.ts";
 
 function usage(): never {
   console.log(
@@ -117,11 +121,25 @@ async function main(): Promise<number> {
       if (!principalId) {
         usage();
       }
-      if (removeUser(principalId)) {
-        console.log(`removed ${principalId}`);
+      const { removed, revocation } = await removeUserWithBankData(
+        principalId,
+        revokeUalaConnection,
+      );
+      if (revocation === "revoked") {
+        console.log(`revoked the Ualá connection of ${principalId}`);
+      } else if (revocation === "failed") {
+        console.error(
+          `WARNING: the Ualá connection of ${principalId} was deleted here but NOT revoked at Ualá.\n` +
+            "The account holder must revoke nook's access from the Ualá app.",
+        );
+      }
+      if (removed) {
+        console.log(`removed ${principalId} and its local bank data`);
         return 0;
       }
-      console.error(`${principalId} not found`);
+      console.error(
+        `${principalId} not found (any leftover bank data was deleted)`,
+      );
       return 1;
     }
 
