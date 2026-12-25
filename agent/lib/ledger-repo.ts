@@ -152,7 +152,7 @@ function nextStepFor(outcome: LedgerOutcome): string | undefined {
 /** The slice of a sandbox session this module needs. */
 export type LedgerSandbox = Pick<
   SandboxSession,
-  "spawn" | "readFile" | "writeBinaryFile" | "removePath"
+  "spawn" | "readFile" | "writeBinaryFile"
 >;
 
 type SyncOptions = { transport?: GitTransport };
@@ -288,7 +288,7 @@ async function withSandboxBundle<T>(
   try {
     return await fn(path);
   } finally {
-    await sb.removePath({ path, force: true });
+    await runBounded(sb, `rm -f ${path}`);
   }
 }
 
@@ -492,7 +492,7 @@ export type PushPreview = { approval: PushApproval | null; summary: string };
  * will then say why. On conflict the repo is deliberately left mid-rebase for
  * the agent to resolve with local git.
  */
-export async function previewPush(
+async function previewPushNow(
   sb: LedgerSandbox,
   user: NookUser,
   options: SyncOptions = {},
@@ -548,7 +548,7 @@ export async function previewPush(
 
 /** Telegram drops the approve button past 4000 characters; stay far below. */
 const MAX_LISTED = 8;
-const MAX_LINE = 80;
+const MAX_LINE = 60;
 
 export function pushSummary(changes: PendingChanges): string {
   const { commits, addedTransactions, removedTransactions } = changes;
@@ -611,7 +611,7 @@ function oneLine(text: string): string {
  * card was compared with. If either changed, nothing is pushed: the next call
  * rebases and shows a new card.
  */
-export async function pushPending(
+async function pushPendingNow(
   sb: LedgerSandbox,
   user: NookUser,
   approval: PushApproval | null,
@@ -673,7 +673,7 @@ export async function pushPending(
  * push them. On conflict the repo is left mid-rebase for the agent to
  * resolve with local git, same as the push path.
  */
-export async function pullOnly(
+async function pullOnlyNow(
   sb: LedgerSandbox,
   user: NookUser,
   options: SyncOptions = {},
@@ -744,7 +744,7 @@ export async function cloneLedger(
       const bundle = await repo.exportBundle(null);
       await withSandboxBundle(sb, async (path) => {
         await sb.writeBinaryFile({ path, content: bundle });
-        await sb.removePath({ path: REPO, recursive: true, force: true });
+        await runBounded(sb, `rm -rf ${REPO}`);
         const clone = await runBounded(
           sb,
           `${SANDBOX_GIT} clone --quiet --branch ${shellQuote(repo.branch)} ${path} ${REPO}`,
@@ -795,3 +795,34 @@ export async function remoteUalaIds(
     throw err;
   }
 }
+
+/** Last sync queued for each user. */
+const queues = new Map<string, Promise<unknown>>();
+
+/**
+ * One sync at a time per user: the model can call `push` and `pull` in
+ * parallel, and two rebases in the same clone break each other.
+ */
+function oneAtATime<A extends [LedgerSandbox, NookUser, ...unknown[]], T>(
+  sync: (...args: A) => Promise<T>,
+): (...args: A) => Promise<T> {
+  return async (...args) => {
+    const { principalId } = args[1];
+    const previous = queues.get(principalId);
+    const current = (previous ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() => sync(...args));
+    queues.set(principalId, current);
+    try {
+      return await current;
+    } finally {
+      if (queues.get(principalId) === current) {
+        queues.delete(principalId);
+      }
+    }
+  };
+}
+
+export const previewPush = oneAtATime(previewPushNow);
+export const pushPending = oneAtATime(pushPendingNow);
+export const pullOnly = oneAtATime(pullOnlyNow);

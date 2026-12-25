@@ -254,6 +254,8 @@ services:
   nook:
     image: nook:latest
     restart: unless-stopped
+    # A runaway sandbox costs a restart, not the host.
+    mem_limit: 2g
     env_file: .env
     environment:
       NOOK_DB_PATH: /data/nook.db

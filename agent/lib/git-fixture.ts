@@ -129,9 +129,6 @@ export async function createForge(
         forge.written.push(Buffer.from(content));
         await writeFile(inside(path), content);
       },
-      async removePath({ path, recursive = false, force = false }) {
-        await rm(inside(path), { recursive, force });
-      },
     } satisfies LedgerSandbox,
   };
 

@@ -297,6 +297,10 @@ export async function withForgeRepo<T>(
         if (type.trim() !== "commit") {
           throw new GitError("el bundle no apunta a un commit");
         }
+        // A few trees that repeat each other expand to billions of paths, which
+        // git diff would hold in memory. This one streams, so its output limit
+        // stops it.
+        await git(inRepo("ls-tree", "-r", "--name-only", sha));
         return sha;
       },
 

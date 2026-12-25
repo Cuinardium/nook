@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { appendFile, chmod, mkdir, rm, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  chmod,
+  mkdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { withForgeRepo } from "./forge.ts";
 import { createForge, type TestForge } from "./git-fixture.ts";
 import {
   cloneLedger,
@@ -297,6 +305,32 @@ describe("a hostile sandbox", () => {
     assert.match(summary, /No pude leer/);
   });
 
+  it("cannot make the runtime walk a tree bomb", async () => {
+    await clone();
+    await forge.sb(`
+      t=$(git mktree </dev/null); b=$(echo x | git hash-object -w --stdin)
+      t=$(for i in 0 1 2 3 4 5 6 7 8 9; do printf '100644 blob %s\\t%s.journal\\n' $b $i; done | git mktree)
+      for level in 1 2 3 4 5 6 7 8; do
+        t=$(for i in 0 1 2 3 4 5 6 7 8 9; do printf '040000 tree %s\\td%s\\n' $t $i; done | git mktree)
+      done
+      git update-ref refs/heads/libro $(git commit-tree -p HEAD -m x $t)
+    `);
+    await forge.sb("git bundle create -q --version=2 ../b.bundle libro ^origin/libro");
+    const bundle = await readFile(join(forge.root, "b.bundle"));
+    assert.ok(bundle.byteLength < 5000);
+    await assert.rejects(
+      withForgeRepo(
+        forge.user,
+        async (repo) => {
+          await repo.fetch();
+          await repo.importBundle(bundle);
+        },
+        FILES,
+      ),
+      /MAXBUFFER/,
+    );
+  });
+
   it("gains nothing from hooks, helpers or URL rewrites", async () => {
     await clone();
     await record("Café");
@@ -464,6 +498,20 @@ describe("previewPush", () => {
     assert.match(summary, /main\.journal \(\+0 -1\)/);
     assert.match(summary, /^- +gastos:varios +\$10$/m);
     assert.match(summary, /^\+ +gastos:varios +\$999999$/m);
+  });
+
+  it("survives parallel calls with the remote ahead", async () => {
+    await clone();
+    await record("Café");
+    await forge.commitRemote("otro.journal", tx("11", "Remoto"));
+    const previews = await Promise.all(
+      [1, 2, 3].map(() => previewPush(forge.sandbox, forge.user, FILES)),
+    );
+    const sha = await forge.sb("git rev-parse HEAD");
+    assert.deepEqual(
+      previews.map(({ approval }) => approval?.sha),
+      [sha, sha, sha],
+    );
   });
 
   it("says why there is nothing to approve", async () => {
