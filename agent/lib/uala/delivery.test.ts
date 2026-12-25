@@ -427,6 +427,23 @@ describe("resend", () => {
     assert.equal(world.sent.length, 1);
   });
 
+  it("notes a push from the hook, and only a push that landed", async () => {
+    const { default: hook } = await import("../../hooks/session-state.ts");
+    const settled = hook.events?.["call.settled"] as (
+      event: unknown,
+      ctx: unknown,
+    ) => void;
+    world.open("s1").record("ana");
+    const settle = (output: unknown) =>
+      settled({ data: { callId: "c", output } }, { session: { id: "s1" } });
+    settle({ status: "blocked", reason: "x", files: [] });
+    settle({ status: "completed", exitCode: 0 });
+    settle(undefined);
+    assert.equal(state.pendingPush("ana"), null);
+    settle({ status: "pushed", sha: "abc1234" });
+    assert.notEqual(state.pendingPush("ana"), null);
+  });
+
   it("leaves a movement in the outbox when eve rejects the message", async () => {
     detect("ana", "m1");
     world.overrides.send = async () => {

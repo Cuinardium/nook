@@ -1,17 +1,15 @@
-import { call } from "eve/events";
 import { defineHook, type HookContext } from "eve/hooks";
-import { toolResultFrom } from "eve/tools";
-import { errorMessage } from "../lib/audit-fields";
-import { nookUserOf } from "../lib/caller";
-import { log } from "../lib/log";
+import { errorMessage } from "../lib/audit-fields.ts";
+import { nookUserOf } from "../lib/caller.ts";
+import { outcomeSchema } from "../lib/ledger-repo.ts";
+import { log } from "../lib/log.ts";
 import {
   forgetSession,
   recordFailedTurns,
   recordPush,
   recordSession,
   updateSession,
-} from "../lib/uala/session-state";
-import push from "../tools/push";
+} from "../lib/uala/session-state.ts";
 
 /** A thrown hook fails the user's turn; bookkeeping must never do that. */
 function safe(ctx: HookContext, run: () => void): void {
@@ -58,10 +56,12 @@ export default defineHook({
       safe(ctx, () => recordFailedTurns(ctx.session.id, ctx.view));
     },
 
+    // Read from the event, like the audit hook: in a production build
+    // `toolResultFrom` did not match the push tool.
     "call.settled"(event, ctx) {
       safe(ctx, () => {
-        const result = toolResultFrom(call(ctx.view, event.data.callId), push);
-        if (result?.output.status === "pushed") {
+        const output = outcomeSchema.safeParse(event.data.output);
+        if (output.success && output.data.status === "pushed") {
           recordPush(ctx.session.id);
         }
       });
