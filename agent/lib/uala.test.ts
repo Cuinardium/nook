@@ -192,6 +192,76 @@ describe("token refresh", () => {
     assert.equal(calls, 1);
   });
 
+  it("refreshes proactively before expiry, matching the 15-minute cron cadence", async () => {
+    saveOAuthClient({
+      clientId: "client-early",
+      redirectUri: "https://callback.example/early",
+      registration: { client_id: "client-early" },
+    });
+    saveConnection({
+      principalId: "early-user",
+      clientId: "client-early",
+      redirectUri: "https://callback.example/early",
+      accessToken: "expiring-access",
+      refreshToken: "early-refresh",
+      tokenType: "Bearer",
+      scope: "accounts:read",
+      expiresAt: Date.now() + 10 * 60_000,
+    });
+    let calls = 0;
+    const fetchImpl = metadataFetch(() => {
+      calls += 1;
+      return jsonResponse({
+        access_token: "fresh-access",
+        refresh_token: "fresh-refresh",
+        token_type: "Bearer",
+        expires_in: "3599",
+      });
+    });
+    const token = await getValidAccessToken("early-user", { fetchImpl });
+    assert.equal(calls, 1);
+    assert.equal(token.accessToken, "fresh-access");
+    assert.ok(token.expiresAt > Date.now() + 3_000_000);
+    assert.equal(getConnection("early-user")?.refreshToken, "fresh-refresh");
+  });
+
+  it("keeps the connection when another process already rotated the refresh token", async () => {
+    saveOAuthClient({
+      clientId: "client-race",
+      redirectUri: "https://callback.example/race",
+      registration: { client_id: "client-race" },
+    });
+    saveConnection({
+      principalId: "race-user",
+      clientId: "client-race",
+      redirectUri: "https://callback.example/race",
+      accessToken: "stale-access",
+      refreshToken: "stale-refresh",
+      tokenType: "Bearer",
+      scope: "accounts:read",
+      expiresAt: Date.now() - 1_000,
+    });
+    let calls = 0;
+    const fetchImpl = metadataFetch((params) => {
+      calls += 1;
+      if (calls === 1) {
+        assert.equal(params.get("refresh_token"), "stale-refresh");
+        updateConnectionTokens("race-user", {
+          accessToken: "winner-access",
+          refreshToken: "winner-refresh",
+          expiresAt: Date.now() + 60 * 60_000,
+        });
+        return jsonResponse({ error: "invalid_grant" }, 400);
+      }
+      return jsonResponse({ error: "unexpected refresh" }, 500);
+    });
+    const token = await getValidAccessToken("race-user", { fetchImpl });
+    assert.equal(calls, 1);
+    assert.equal(token.accessToken, "winner-access");
+    assert.equal(hasActiveConnection("race-user"), true);
+    assert.equal(getConnection("race-user")?.reauthRequiredAt, null);
+  });
+
   it("marks the connection for reauth when the refresh token is rejected", async () => {
     saveOAuthClient({
       clientId: "client-reauth",

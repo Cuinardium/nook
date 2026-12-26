@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { log } from "./log.ts";
+import { log, type LogFields } from "./log.ts";
 import {
   deleteConnection,
   getConnection,
@@ -8,8 +8,10 @@ import {
   markAccessTokenExpired,
   markConnectionError,
   markConnectionReauth,
+  releaseRefreshLock,
   saveConnection,
   saveOAuthClient,
+  tryAcquireRefreshLock,
   updateConnectionTokens,
   type UalaConnectionRecord,
   type UalaOAuthClientRecord,
@@ -30,7 +32,14 @@ export const UALA_TOOL_ALLOWLIST = [
   "get_fci_performance",
 ] as const;
 
-const REFRESH_MARGIN_MS = 60_000;
+// The cron polls every 15 minutes. Keep more than one interval of margin so
+// the refresh happens while the refresh grant is still valid, instead of
+// waking up after the access token (and possibly the grant) already expired.
+const REFRESH_MARGIN_MS = 20 * 60_000;
+const REFRESH_LOCK_TTL_MS = 60_000;
+const REFRESH_LOCK_POLL_MS = 100;
+const REFRESH_LOCK_WAIT_MS = 90_000;
+const DEFAULT_TOKEN_TTL_SECONDS = 3600;
 const HTTP_TIMEOUT_MS = 15_000;
 
 export class UalaError extends Error {
@@ -57,6 +66,36 @@ export class UalaReauthRequiredError extends UalaError {
       }. Corré: node scripts/uala.ts authorize --principal ${principalId}`,
     );
     this.name = "UalaReauthRequiredError";
+  }
+}
+
+function markReauth(
+  principalId: string,
+  reason: string,
+  fields: LogFields = {},
+): void {
+  markConnectionReauth(principalId, reason);
+  log.error({
+    event: "uala.reauth_required",
+    principalId,
+    reason,
+    ...fields,
+  });
+}
+
+function summarizeOAuthError(text: string): LogFields {
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const fields: LogFields = {};
+    if (typeof parsed.error === "string") {
+      fields.oauthError = parsed.error.slice(0, 100);
+    }
+    if (typeof parsed.error_description === "string") {
+      fields.oauthErrorDescription = parsed.error_description.slice(0, 200);
+    }
+    return fields;
+  } catch {
+    return {};
   }
 }
 
@@ -224,12 +263,53 @@ export async function startUalaAuthorization(input: {
   };
 }
 
-function expiresAtFrom(expiresIn: unknown): number {
-  const seconds =
-    typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0
-      ? expiresIn
-      : 3600;
-  return Date.now() + seconds * 1000;
+function positiveNumber(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+function jwtExpirationMs(token: string): number | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(
+      Buffer.from(parts[1] ?? "", "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+    const exp = positiveNumber(payload.exp);
+    return exp === null ? null : exp * 1000;
+  } catch {
+    return null;
+  }
+}
+
+function expiresAtFrom(expiresIn: unknown, accessToken?: string): number {
+  const candidates: number[] = [];
+  const seconds = positiveNumber(expiresIn);
+  if (seconds !== null) {
+    candidates.push(Date.now() + seconds * 1000);
+  }
+  if (accessToken) {
+    const jwtExp = jwtExpirationMs(accessToken);
+    if (jwtExp !== null) {
+      candidates.push(jwtExp);
+    }
+  }
+  return candidates.length > 0
+    ? Math.min(...candidates)
+    : Date.now() + DEFAULT_TOKEN_TTL_SECONDS * 1000;
 }
 
 function validateTokenResponse(raw: unknown): TokenResponse {
@@ -262,11 +342,14 @@ export async function completeUalaAuthorization(input: {
   redirectUri: string;
   code: string;
   verifier: string;
+  clientId?: string;
   fetchImpl?: FetchImpl;
 }): Promise<{ scope: string; expiresAt: number }> {
   const fetchImpl = input.fetchImpl ?? fetch;
-  const client = getOAuthClientByRedirectUri(input.redirectUri);
-  if (!client) {
+  const client = input.clientId
+    ? getOAuthClientById(input.clientId)
+    : getOAuthClientByRedirectUri(input.redirectUri);
+  if (!client || client.redirectUri !== input.redirectUri) {
     throw new UalaError(
       "No hay un cliente OAuth registrado para esa redirect_uri.",
     );
@@ -301,7 +384,7 @@ export async function completeUalaAuthorization(input: {
   if (!tokens.refresh_token) {
     throw new UalaError("Ualá no devolvió refresh_token.");
   }
-  const expiresAt = expiresAtFrom(tokens.expires_in);
+  const expiresAt = expiresAtFrom(tokens.expires_in, tokens.access_token);
   saveConnection({
     principalId: input.principalId,
     clientId: client.clientId,
@@ -322,13 +405,81 @@ export async function completeUalaAuthorization(input: {
 
 const tokenLocks = new Map<string, Promise<unknown>>();
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function withPrincipalLock<T>(
   principalId: string,
   fn: () => Promise<T>,
 ): Promise<T> {
   const key = principalId;
   const previous = tokenLocks.get(key) ?? Promise.resolve();
-  const run = previous.catch(() => undefined).then(fn);
+  const run = previous.catch(() => undefined).then(async () => {
+    const lockToken = crypto.randomUUID();
+    const lockStartedAt = Date.now();
+    const deadline = lockStartedAt + REFRESH_LOCK_WAIT_MS;
+    let waitedMs = 0;
+    for (;;) {
+      let acquired = false;
+      try {
+        acquired = tryAcquireRefreshLock(
+          principalId,
+          lockToken,
+          REFRESH_LOCK_TTL_MS,
+        );
+      } catch (err) {
+        log.warn({
+          event: "uala.refresh_lock_retry",
+          principalId,
+          msg: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (acquired) {
+        if (waitedMs > 0) {
+          log.info({
+            event: "uala.refresh_lock_acquired",
+            principalId,
+            waitedMs: Date.now() - lockStartedAt,
+          });
+        }
+        break;
+      }
+      if (waitedMs === 0) {
+        log.info({
+          event: "uala.refresh_lock_contended",
+          principalId,
+        });
+      }
+      waitedMs = Date.now() - lockStartedAt;
+      if (Date.now() >= deadline) {
+        log.error({
+          event: "uala.refresh_lock_timeout",
+          principalId,
+          waitedMs,
+        });
+        throw new UalaError(
+          `No se pudo obtener el lock de refresh de Ualá para ${principalId}.`,
+        );
+      }
+      await sleep(
+        REFRESH_LOCK_POLL_MS + Math.floor(Math.random() * REFRESH_LOCK_POLL_MS),
+      );
+    }
+    try {
+      return await fn();
+    } finally {
+      try {
+        releaseRefreshLock(principalId, lockToken);
+      } catch (err) {
+        log.warn({
+          event: "uala.refresh_lock_release_failed",
+          principalId,
+          msg: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  });
   tokenLocks.set(key, run);
   try {
     return await run;
@@ -339,18 +490,33 @@ async function withPrincipalLock<T>(
   }
 }
 
+type ValidToken = { accessToken: string; expiresAt: number; scope: string };
+
 async function refreshConnection(
   principalId: string,
-  options: { force: boolean },
+  options: { force: boolean; rejectedAccessToken?: string },
   fetchImpl: FetchImpl,
-): Promise<{ accessToken: string; expiresAt: number; scope: string }> {
+): Promise<ValidToken> {
   return await withPrincipalLock(principalId, async () => {
-    const connection = getConnection(principalId);
+    let connection = getConnection(principalId);
     if (!connection) {
       throw new UalaNotConnectedError(principalId);
     }
     if (connection.reauthRequiredAt) {
       throw new UalaReauthRequiredError(principalId, "requiere reautorización");
+    }
+    if (
+      options.force &&
+      options.rejectedAccessToken !== undefined &&
+      connection.accessToken !== options.rejectedAccessToken &&
+      connection.expiresAt > Date.now() + REFRESH_MARGIN_MS
+    ) {
+      // Another call already rotated past the token that got rejected.
+      return {
+        accessToken: connection.accessToken,
+        expiresAt: connection.expiresAt,
+        scope: connection.scope,
+      };
     }
     if (
       !options.force &&
@@ -362,68 +528,164 @@ async function refreshConnection(
         scope: connection.scope,
       };
     }
-    const client = getOAuthClientById(connection.clientId);
-    if (!client) {
-      markConnectionReauth(principalId, "cliente OAuth no encontrado");
-      throw new UalaReauthRequiredError(
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const usedRefreshToken = connection.refreshToken;
+      const client = getOAuthClientById(connection.clientId);
+      if (!client) {
+        markReauth(principalId, "cliente OAuth no encontrado", {
+          attempt: attempt + 1,
+          clientId: connection.clientId,
+        });
+        throw new UalaReauthRequiredError(
+          principalId,
+          "cliente OAuth no encontrado",
+        );
+      }
+      const now = Date.now();
+      log.info({
+        event: "uala.token_refresh_attempt",
         principalId,
-        "cliente OAuth no encontrado",
-      );
-    }
-    const { oauth } = await getUalaMetadata(fetchImpl);
-    const params = new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: connection.refreshToken,
-      client_id: client.clientId,
-      resource: UALA_MCP_URL,
-    });
-    if (client.clientSecret) {
-      params.set("client_secret", client.clientSecret);
-    }
-    let res: Response;
-    try {
-      res = await httpFetch(fetchImpl, oauth.token_endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/x-www-form-urlencoded",
-          accept: "application/json",
-        },
-        body: params,
+        attempt: attempt + 1,
+        force: options.force,
+        clientId: client.clientId,
+        expiresAt: new Date(connection.expiresAt).toISOString(),
+        msUntilExpiry: connection.expiresAt - now,
       });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      markConnectionError(principalId, `refresh: ${message}`);
-      throw new UalaError(`No se pudo renovar el acceso a Ualá: ${message}`);
+      let oauth: OAuthMetadata;
+      try {
+        ({ oauth } = await getUalaMetadata(fetchImpl));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        markConnectionError(principalId, `metadata: ${message}`);
+        log.warn({
+          event: "uala.token_refresh_failed",
+          principalId,
+          attempt: attempt + 1,
+          stage: "metadata",
+          error: message,
+        });
+        throw new UalaError(`No se pudo obtener la metadata OAuth de Ualá: ${message}`);
+      }
+      const params = new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: usedRefreshToken,
+        client_id: client.clientId,
+        resource: UALA_MCP_URL,
+      });
+      if (connection.scope) {
+        params.set("scope", connection.scope);
+      }
+      if (client.clientSecret) {
+        params.set("client_secret", client.clientSecret);
+      }
+      let res: Response;
+      try {
+        res = await httpFetch(fetchImpl, oauth.token_endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            accept: "application/json",
+          },
+          body: params,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        markConnectionError(principalId, `refresh: ${message}`);
+        log.warn({
+          event: "uala.token_refresh_failed",
+          principalId,
+          attempt: attempt + 1,
+          stage: "token_request",
+          error: message,
+        });
+        throw new UalaError(`No se pudo renovar el acceso a Ualá: ${message}`);
+      }
+      const text = await res.text();
+      if (res.status === 400 || res.status === 401 || res.status === 403) {
+        const oauthError = summarizeOAuthError(text);
+        const latest = getConnection(principalId);
+        if (latest && latest.refreshToken !== usedRefreshToken) {
+          // The grant was rotated by another process while our request was in
+          // flight. Retry with the newer refresh token instead of marking the
+          // connection as revoked (which would disable the cron).
+          log.warn({
+            event: "uala.token_refresh_stale_rotation",
+            principalId,
+            attempt: attempt + 1,
+            status: res.status,
+            ...oauthError,
+            latestReauthRequired: Boolean(latest.reauthRequiredAt),
+            latestExpiresAt: new Date(latest.expiresAt).toISOString(),
+          });
+          if (latest.reauthRequiredAt) {
+            throw new UalaReauthRequiredError(
+              principalId,
+              "requiere reautorización",
+            );
+          }
+          if (latest.expiresAt > Date.now() + REFRESH_MARGIN_MS) {
+            return {
+              accessToken: latest.accessToken,
+              expiresAt: latest.expiresAt,
+              scope: latest.scope,
+            };
+          }
+          connection = latest;
+          continue;
+        }
+        const reason = `refresh rechazado (${res.status})`;
+        log.error({
+          event: "uala.token_refresh_rejected",
+          principalId,
+          attempt: attempt + 1,
+          status: res.status,
+          ...oauthError,
+        });
+        markReauth(principalId, reason, {
+          attempt: attempt + 1,
+          status: res.status,
+          ...oauthError,
+        });
+        throw new UalaReauthRequiredError(principalId, reason);
+      }
+      if (!res.ok) {
+        const reason = `refresh ${res.status}`;
+        const oauthError = summarizeOAuthError(text);
+        markConnectionError(principalId, `${reason}: ${text.slice(0, 200)}`);
+        log.warn({
+          event: "uala.token_refresh_failed",
+          principalId,
+          attempt: attempt + 1,
+          stage: "token_response",
+          status: res.status,
+          ...oauthError,
+        });
+        throw new UalaError(
+          `Ualá respondió ${res.status} al renovar el token: ${text.slice(0, 200)}`,
+        );
+      }
+      const tokens = validateTokenResponse(JSON.parse(text));
+      const nextRefreshToken = tokens.refresh_token ?? connection.refreshToken;
+      const expiresAt = expiresAtFrom(tokens.expires_in, tokens.access_token);
+      const scope = tokens.scope ?? connection.scope;
+      updateConnectionTokens(principalId, {
+        accessToken: tokens.access_token,
+        refreshToken: nextRefreshToken,
+        expiresAt,
+        scope,
+      });
+      log.info({
+        event: "uala.token_refreshed",
+        principalId,
+        attempt: attempt + 1,
+        refreshRotated: Boolean(tokens.refresh_token),
+        expiresAt: new Date(expiresAt).toISOString(),
+        expiresInMs: expiresAt - Date.now(),
+      });
+      return { accessToken: tokens.access_token, expiresAt, scope };
     }
-    const text = await res.text();
-    if (res.status === 400 || res.status === 401 || res.status === 403) {
-      const reason = `refresh rechazado (${res.status})`;
-      markConnectionReauth(principalId, reason);
-      throw new UalaReauthRequiredError(principalId, reason);
-    }
-    if (!res.ok) {
-      const reason = `refresh ${res.status}`;
-      markConnectionError(principalId, `${reason}: ${text.slice(0, 200)}`);
-      throw new UalaError(
-        `Ualá respondió ${res.status} al renovar el token: ${text.slice(0, 200)}`,
-      );
-    }
-    const tokens = validateTokenResponse(JSON.parse(text));
-    const nextRefreshToken = tokens.refresh_token ?? connection.refreshToken;
-    const expiresAt = expiresAtFrom(tokens.expires_in);
-    const scope = tokens.scope ?? connection.scope;
-    updateConnectionTokens(principalId, {
-      accessToken: tokens.access_token,
-      refreshToken: nextRefreshToken,
-      expiresAt,
-      scope,
-    });
-    log.info({
-      event: "uala.token_refreshed",
-      principalId,
-      refreshRotated: Boolean(tokens.refresh_token),
-    });
-    return { accessToken: tokens.access_token, expiresAt, scope };
+    throw new UalaError("No se pudo renovar el acceso a Ualá.");
   });
 }
 
@@ -431,9 +693,10 @@ export async function getValidAccessToken(
   principalId: string,
   options: {
     forceRefresh?: boolean;
+    rejectedAccessToken?: string;
     fetchImpl?: FetchImpl;
   } = {},
-): Promise<{ accessToken: string; expiresAt: number; scope: string }> {
+): Promise<ValidToken> {
   const connection = getConnection(principalId);
   if (!connection) {
     throw new UalaNotConnectedError(principalId);
@@ -451,9 +714,24 @@ export async function getValidAccessToken(
       scope: connection.scope,
     };
   }
+  if (
+    options.forceRefresh &&
+    options.rejectedAccessToken !== undefined &&
+    connection.accessToken !== options.rejectedAccessToken &&
+    connection.expiresAt > Date.now() + REFRESH_MARGIN_MS
+  ) {
+    return {
+      accessToken: connection.accessToken,
+      expiresAt: connection.expiresAt,
+      scope: connection.scope,
+    };
+  }
   return await refreshConnection(
     principalId,
-    { force: Boolean(options.forceRefresh) },
+    {
+      force: Boolean(options.forceRefresh),
+      rejectedAccessToken: options.rejectedAccessToken,
+    },
     options.fetchImpl ?? fetch,
   );
 }
@@ -462,6 +740,7 @@ export async function forceAccessTokenRefresh(
   principalId: string,
 ): Promise<void> {
   markAccessTokenExpired(principalId);
+  log.info({ event: "uala.token_evicted", principalId });
 }
 
 export async function revokeUalaConnection(
@@ -658,15 +937,71 @@ async function runWithMcpToken<T>(
     if (!(err instanceof UalaUnauthorizedError)) {
       throw err;
     }
+    log.warn({
+      event: "uala.mcp_unauthorized",
+      principalId,
+      tokenExpiresAt: new Date(tokenInfo.expiresAt).toISOString(),
+      msUntilExpiry: tokenInfo.expiresAt - Date.now(),
+      forcedRefresh: true,
+    });
     tokenInfo = await getValidAccessToken(principalId, {
       forceRefresh: true,
+      rejectedAccessToken: tokenInfo.accessToken,
       fetchImpl,
     });
     try {
-      return await attempt(tokenInfo.accessToken);
+      const value = await attempt(tokenInfo.accessToken);
+      log.info({
+        event: "uala.mcp_retry_succeeded",
+        principalId,
+        tokenExpiresAt: new Date(tokenInfo.expiresAt).toISOString(),
+      });
+      return value;
     } catch (retryErr) {
       if (retryErr instanceof UalaUnauthorizedError) {
-        markConnectionReauth(principalId, "token rechazado por Ualá MCP");
+        const latest = getConnection(principalId);
+        if (
+          latest &&
+          latest.accessToken !== tokenInfo.accessToken &&
+          !latest.reauthRequiredAt &&
+          latest.expiresAt > Date.now() + REFRESH_MARGIN_MS
+        ) {
+          log.warn({
+            event: "uala.mcp_stale_token_retry",
+            principalId,
+            latestTokenExpiresAt: new Date(latest.expiresAt).toISOString(),
+          });
+          try {
+            const value = await attempt(latest.accessToken);
+            log.info({
+              event: "uala.mcp_retry_succeeded",
+              principalId,
+              tokenExpiresAt: new Date(latest.expiresAt).toISOString(),
+            });
+            return value;
+          } catch (finalErr) {
+            if (!(finalErr instanceof UalaUnauthorizedError)) {
+              throw finalErr;
+            }
+            tokenInfo = {
+              accessToken: latest.accessToken,
+              expiresAt: latest.expiresAt,
+              scope: latest.scope,
+            };
+          }
+        }
+        const current = getConnection(principalId);
+        if (!current || current.accessToken === tokenInfo.accessToken) {
+          markReauth(principalId, "token rechazado por Ualá MCP", {
+            tokenExpiresAt: new Date(tokenInfo.expiresAt).toISOString(),
+          });
+        } else {
+          log.warn({
+            event: "uala.mcp_token_rejected_without_reauth",
+            principalId,
+            reason: "el token cambió en la DB durante el reintento",
+          });
+        }
         throw new UalaReauthRequiredError(
           principalId,
           "token rechazado por Ualá MCP",

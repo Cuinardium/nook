@@ -37,11 +37,20 @@ export default defineSchedule({
       return;
     }
     running = true;
+    const startedAt = Date.now();
     try {
-      const users = getUsers().filter((user) =>
+      const allUsers = getUsers();
+      const users = allUsers.filter((user) =>
         hasActiveConnection(user.principalId),
       );
+      log.info({
+        event: "uala.sync.started",
+        totalUsers: allUsers.length,
+        activeUsers: users.length,
+        principalIds: users.map((user) => user.principalId),
+      });
       for (const user of users) {
+        const userStartedAt = Date.now();
         try {
           const result = await detectNewUalaTransactions(user.principalId);
           for (const source of result.sources) {
@@ -54,6 +63,17 @@ export default defineSchedule({
               });
             }
           }
+          log.info({
+            event: "uala.sync.user_polled",
+            principalId: user.principalId,
+            durationMs: Date.now() - userStartedAt,
+            newTransactions: result.newTransactions.length,
+            sourceErrors: result.sources.filter((source) => source.error)
+              .length,
+            initializedSources: result.sources.filter(
+              (source) => source.initialized,
+            ).length,
+          });
           if (result.newTransactions.length === 0) {
             continue;
           }
@@ -96,11 +116,17 @@ export default defineSchedule({
           log.error({
             event: "uala.sync.failed",
             principalId: user.principalId,
+            errorName: err instanceof Error ? err.name : typeof err,
+            durationMs: Date.now() - userStartedAt,
             msg: message,
           });
         }
       }
     } finally {
+      log.info({
+        event: "uala.sync.finished",
+        durationMs: Date.now() - startedAt,
+      });
       running = false;
     }
   },

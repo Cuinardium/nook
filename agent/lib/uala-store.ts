@@ -88,6 +88,11 @@ function openDb(): DatabaseSync {
       last_error      TEXT,
       PRIMARY KEY (principal_id, source)
     );
+    CREATE TABLE IF NOT EXISTS uala_refresh_locks (
+      principal_id TEXT PRIMARY KEY,
+      lock_token   TEXT NOT NULL,
+      expires_at   INTEGER NOT NULL
+    );
   `);
   db = opened;
   return opened;
@@ -343,6 +348,58 @@ export function markAccessTokenExpired(principalId: string): void {
        WHERE principal_id = ?`,
     )
     .run(nowIso(), principalId);
+}
+
+/**
+ * Cross-process refresh mutex. Refresh tokens are rotated on use, so two
+ * processes (server + CLI, overlapping deploys, separate workers) refreshing
+ * the same grant concurrently would make one of them reuse a dead token and
+ * permanently mark the connection as needing re-auth.
+ */
+export function tryAcquireRefreshLock(
+  principalId: string,
+  lockToken: string,
+  ttlMs: number,
+): boolean {
+  const now = Date.now();
+  const expiresAt = now + ttlMs;
+  return withTransaction((database) => {
+    const existing = database
+      .prepare(
+        `SELECT lock_token, expires_at FROM uala_refresh_locks
+         WHERE principal_id = ?`,
+      )
+      .get(principalId) as Record<string, unknown> | undefined;
+    if (
+      existing &&
+      String(existing.lock_token) !== lockToken &&
+      Number(existing.expires_at) > now
+    ) {
+      return false;
+    }
+    database
+      .prepare(
+        `INSERT INTO uala_refresh_locks (principal_id, lock_token, expires_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(principal_id) DO UPDATE SET
+           lock_token = excluded.lock_token,
+           expires_at = excluded.expires_at`,
+      )
+      .run(principalId, lockToken, expiresAt);
+    return true;
+  });
+}
+
+export function releaseRefreshLock(
+  principalId: string,
+  lockToken: string,
+): void {
+  openDb()
+    .prepare(
+      `DELETE FROM uala_refresh_locks
+       WHERE principal_id = ? AND lock_token = ?`,
+    )
+    .run(principalId, lockToken);
 }
 
 export function deleteConnection(principalId: string): void {

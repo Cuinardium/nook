@@ -68,6 +68,27 @@ curl -X POST http://localhost:2000/eve/v1/dev/schedules/uala-sync
 Los estados y tokens viven en `nook.db`, por lo que sobreviven a los deploys
 que borran sesiones; no se guardan en el sandbox ni se loguean.
 
+### Observabilidad de la conexión Ualá
+
+El flujo de tokens emite logs JSON por stdout (`agent/lib/uala.ts` y
+`agent/schedules/uala-sync.ts`), sin tokens ni secretos:
+
+- `uala.sync.started` / `uala.sync.user_polled` / `uala.sync.finished`: cada corrida del cron, cuántos usuarios activos hay, duración y movimientos detectados.
+- `uala.sync.failed`: falló el poll de un usuario; `errorName` distingue `UalaReauthRequiredError` de un error transitorio.
+- `uala.token_refresh_attempt` / `uala.token_refreshed`: inicio y resultado del refresh, con `msUntilExpiry`, `attempt` y `expiresAt`.
+- `uala.token_refresh_failed`: fallo transitorio (red, metadata, HTTP 5xx) sin marcar reauth.
+- `uala.token_refresh_stale_rotation`: otro proceso ya había rotado el refresh token; se usó el token nuevo.
+- `uala.token_refresh_rejected` / `uala.reauth_required`: Ualá rechazó el refresh (400/401/403) y la conexión quedó marcada para reconectar; incluye `status`, `oauthError` y `oauthErrorDescription`.
+- `uala.refresh_lock_contended` / `uala.refresh_lock_acquired` / `uala.refresh_lock_timeout`: contención entre procesos alrededor del refresh.
+- `uala.mcp_unauthorized` / `uala.mcp_retry_succeeded` / `uala.mcp_token_rejected_without_reauth`: 401 del MCP, refresco y reintento.
+
+Para revisar en el host:
+
+```sh
+docker logs nook-nook-1 --since 24h 2>&1 | grep -a '^{' \
+  | jq -c 'select(.event | startswith("uala.")) | {ts, level, event, principalId, status, oauthError, msUntilExpiry, durationMs, errorName}'
+```
+
 ## Logs
 
 `agent/hooks/audit.ts` writes one JSON object per line to stdout. Every line

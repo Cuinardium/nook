@@ -159,6 +159,7 @@ async function authorize(
       redirectUri,
       code: parsed.code,
       verifier: auth.verifier,
+      clientId: auth.client.clientId,
     });
     console.log(
       `Ualá conectada para ${principalId}. scope=${result.scope} expiresAt=${new Date(result.expiresAt).toISOString()}`,
@@ -218,6 +219,7 @@ async function authorize(
     redirectUri,
     code,
     verifier: auth.verifier,
+    clientId: auth.client.clientId,
   });
   console.log(
     `Ualá conectada para ${principalId}. scope=${result.scope} expiresAt=${new Date(result.expiresAt).toISOString()}`,
