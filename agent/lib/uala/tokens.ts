@@ -85,9 +85,23 @@ export function rejectAccessToken(
     connection?.accessToken === rejectedToken &&
     markConnectionReauth(principalId, reason, connection.grantVersion)
   ) {
+    log.error({ event: "uala.reauth_required", ...timing(connection), reason });
     return new UalaReauthRequiredError(principalId, reason);
   }
   return new UalaError("Ualá rechazó el acceso. Probá de nuevo en un rato.");
+}
+
+/** Log fields that tell a token's expiry from the end of the whole session. */
+function timing(connection: UalaConnectionRecord) {
+  const minutes = (ms: number) => Math.round(ms / 6_000) / 10;
+  const now = Date.now();
+  return {
+    principalId: connection.principalId,
+    connectedAt: connection.connectedAt,
+    sessionMinutes: minutes(now - Date.parse(connection.connectedAt)),
+    expiresAt: new Date(connection.expiresAt).toISOString(),
+    minutesToExpiry: minutes(connection.expiresAt - now),
+  };
 }
 
 function accessOf(connection: UalaConnectionRecord): UalaAccess {
@@ -107,6 +121,7 @@ async function refresh(
   if (!client) {
     return requireReauth(connection, "cliente OAuth no encontrado");
   }
+  log.info({ event: "uala.token_refresh_attempt", ...timing(connection) });
   let tokens: Awaited<ReturnType<typeof refreshAuthorization>>;
   try {
     const metadata = await getUalaMetadata(fetchImpl);
@@ -129,7 +144,8 @@ async function refresh(
       deleteOAuthClient(client.clientId);
     }
     if (code === "invalid_grant" || (code && isUnusableClient(code))) {
-      return requireReauth(connection, `refresh rechazado: ${code}`);
+      const detail = err instanceof UalaRequestError ? err.oauthDetail : null;
+      return requireReauth(connection, `refresh rechazado: ${code}`, detail);
     }
     // Everything else (WAF page, 429, 5xx, timeout, bad body) is transient.
     const message =
@@ -137,6 +153,11 @@ async function refresh(
         ? err.message
         : "No se pudo renovar el acceso a Ualá.";
     markConnectionError(principalId, message);
+    log.warn({
+      event: "uala.token_refresh_failed",
+      ...timing(connection),
+      msg: message,
+    });
     throw err instanceof UalaError ? err : new UalaError(message);
   }
   const access = {
@@ -152,7 +173,16 @@ async function refresh(
     // Revoked or authorized again meanwhile: that write wins over ours.
     return accessOf(activeConnectionOrThrow(principalId));
   }
-  log.info({ event: "uala.token_refreshed", principalId });
+  log.info({
+    event: "uala.token_refreshed",
+    ...timing({ ...connection, expiresAt: access.expiresAt }),
+    // A lifetime shorter than usual means Ualá is cutting it to end with the
+    // session.
+    expiresInReported: tokens.expires_in ?? null,
+    refreshRotated:
+      tokens.refresh_token !== undefined &&
+      tokens.refresh_token !== connection.refreshToken,
+  });
   return access;
 }
 
@@ -160,9 +190,16 @@ async function refresh(
 function requireReauth(
   connection: UalaConnectionRecord,
   reason: string,
+  detail: string | null = null,
 ): UalaAccess {
   const { principalId, grantVersion } = connection;
   if (markConnectionReauth(principalId, reason, grantVersion)) {
+    log.error({
+      event: "uala.reauth_required",
+      ...timing(connection),
+      reason,
+      detail,
+    });
     throw new UalaReauthRequiredError(principalId, reason);
   }
   return accessOf(activeConnectionOrThrow(principalId));

@@ -4,6 +4,7 @@ import {
   StreamableHTTPClientTransport,
   UnauthorizedError,
 } from "@modelcontextprotocol/client";
+import { log } from "../log.ts";
 import {
   HTTP_TIMEOUT_MS,
   UALA_MCP_URL,
@@ -56,6 +57,11 @@ export const withUalaSession = (async <T>(
               `No se pudo consultar Ualá (${describeFailure(err)}).`,
             );
       }
+      log.warn({
+        event: "uala.mcp_unauthorized",
+        principalId,
+        afterRefresh: refreshed !== undefined,
+      });
       if (refreshed && used === (await refreshed)) {
         throw rejectAccessToken(principalId, used);
       }

@@ -111,7 +111,8 @@ no longer a framework event id, which session-events v27 does not have.
 | `context.settled` | compaction outcome |
 | `turn.completed` / `turn.failed` / `turn.cancelled` | turn duration and failure, keyed on the turn's `outcome` |
 | `ledger.push` / `ledger.pull` / `ledger.prices` | domain outcome of the three network/pricing tools |
-| `uala.sync.*` | what the Ualá cron did for each user: `notified`, `deferred`, `failed` |
+| `uala.sync.*` | what the Ualá cron did for each user: `polled`, `notified`, `deferred`, `failed` |
+| `uala.token_*` / `uala.reauth_required` / `uala.mcp_unauthorized` | each refresh and rejection, with the minutes since the login (`sessionMinutes`) and to the token's expiry (`minutesToExpiry`) |
 | `session.failed` / `session.completed` | terminal session outcome |
 
 Tool arguments are truncated and secret-looking values are redacted. Tool
@@ -128,6 +129,12 @@ docker logs nook-nook-1 --since 24h 2>&1 | grep -a '^{' \
 # How a single session spent its time.
 docker logs nook-nook-1 --since 24h 2>&1 | grep -a '^{' \
   | jq -c 'select(.sessionId == "wrun_...") | {ts, event, toolName, ms, status}'
+```
+
+```sh
+# The life of a Ualá connection, from login to rejection.
+docker logs nook-nook-1 --since 24h 2>&1 | grep -a '^{' \
+  | jq -c 'select(.event // "" | test("^uala\\.(token|reauth|mcp)")) | {ts, event, principalId, sessionMinutes, minutesToExpiry, reason, detail, msg}'
 ```
 
 The `grep` drops the multi-line harness errors that share the stream; without it

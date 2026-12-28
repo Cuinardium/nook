@@ -226,6 +226,44 @@ describe("token refresh", () => {
     assert.ok(fetchImpl.requests.every(({ redirect }) => redirect === "error"));
   });
 
+  it("refreshes before expiry, ahead of the next cron run", async () => {
+    connect("early", Date.now() + 16 * 60_000);
+    const fetchImpl = fakeFetch({ "/token": refreshed });
+    const token = await getValidAccessToken("early", { fetchImpl });
+    assert.equal(token.accessToken, "new-access");
+  });
+
+  it("logs why and when the session ended, without tokens", async (t) => {
+    connect("logged");
+    const lines: string[] = [];
+    for (const level of ["info", "error"] as const) {
+      t.mock.method(console, level, (line: string) => lines.push(line));
+    }
+    const token = "x".repeat(64);
+    const fetchImpl = fakeFetch({
+      "/token": () =>
+        json(
+          {
+            error: "invalid_grant",
+            error_description: `session expired for ${token}`,
+          },
+          400,
+        ),
+    });
+    await assert.rejects(
+      getValidAccessToken("logged", { fetchImpl }),
+      (err: Error) => !err.message.includes("session expired"),
+    );
+    const events = lines.map((line) => JSON.parse(line));
+    assert.deepEqual(
+      events.map(({ event }) => event),
+      ["uala.token_refresh_attempt", "uala.reauth_required"],
+    );
+    assert.equal(events[1].detail, "session expired for [oculto]");
+    assert.equal(events[1].sessionMinutes, 0);
+    assert.doesNotMatch(lines.join(), /x{20}|logged-(access|refresh)/);
+  });
+
   it("shares one refresh among callers rejected with the same token", async () => {
     connect("shared", Date.now() + 3_600_000);
     const fetchImpl = fakeFetch({ "/token": refreshed });

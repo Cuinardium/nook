@@ -25,14 +25,24 @@ export class UalaReauthRequiredError extends UalaError {
   }
 }
 
-/** A request to Ualá failed. `oauthCode` is only set for a genuine OAuth rejection. */
+/**
+ * A request to Ualá failed. `oauthCode` is only set for a genuine OAuth
+ * rejection. `oauthDetail` is text written by Ualá: only for the operator's
+ * logs, never for the message, nook.db or the model.
+ */
 export class UalaRequestError extends UalaError {
   readonly oauthCode: string | null;
+  readonly oauthDetail: string | null;
 
-  constructor(message: string, oauthCode: string | null = null) {
+  constructor(
+    message: string,
+    oauthCode: string | null = null,
+    oauthDetail: string | null = null,
+  ) {
     super(message);
     this.name = "UalaRequestError";
     this.oauthCode = oauthCode;
+    this.oauthDetail = oauthDetail;
   }
 }
 

@@ -71,6 +71,11 @@ export function describeFailure(err: unknown, status?: number): string {
   return err instanceof TypeError ? "error de red" : "error inesperado";
 }
 
+/** Masks anything long enough to be a token, in case Ualá echoes one. */
+function maskSecrets(text: string): string {
+  return text.replace(/[\w.~+/=-]{20,}/gu, "[oculto]").slice(0, 200);
+}
+
 /** Runs one OAuth operation of the SDK and turns any failure into a safe error. */
 export async function ualaRequest<T>(
   fetchImpl: FetchImpl,
@@ -91,11 +96,14 @@ export async function ualaRequest<T>(
     // its body claims.
     const conclusive =
       status !== undefined && status < 500 && status !== 429;
+    const rejection =
+      conclusive && err instanceof OAuthError && OAUTH_CODES.has(err.code)
+        ? err
+        : null;
     throw new UalaRequestError(
       `No se pudo ${action} (${describeFailure(err, status)}).`,
-      conclusive && err instanceof OAuthError && OAUTH_CODES.has(err.code)
-        ? err.code
-        : null,
+      rejection?.code ?? null,
+      rejection && maskSecrets(rejection.message),
     );
   }
 }

@@ -9,5 +9,9 @@ export const UALA_TOOL_ALLOWLIST = [
   "get_credit_card_transactions",
 ] as const;
 
-export const REFRESH_MARGIN_MS = 60_000;
+/**
+ * Longer than the cron's 15 minutes, so a token is always refreshed while it
+ * is still valid instead of on the first run after it expired.
+ */
+export const REFRESH_MARGIN_MS = 20 * 60_000;
 export const HTTP_TIMEOUT_MS = 15_000;

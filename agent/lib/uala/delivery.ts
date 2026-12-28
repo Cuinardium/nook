@@ -166,6 +166,12 @@ async function poll({ user, deps, signal }: Run): Promise<void> {
     }
     throw err;
   }
+  log.info({
+    event: "uala.sync.polled",
+    principalId,
+    newMovements: result.newTransactions.length,
+    failedSources: result.sources.filter(({ error }) => error).length,
+  });
   for (const { source, error, issues, possibleGap } of result.sources) {
     if (error) {
       log.warn({
