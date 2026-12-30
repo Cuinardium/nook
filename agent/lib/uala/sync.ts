@@ -407,7 +407,7 @@ export function buildUalaCronPrompt(
           `${resent} de ellos (los que tienen "reenviado": true) ya se habían enviado antes, así que pueden estar registrados, commiteados o sin commitear. Buscá cada uala-id en el journal antes de escribir: si ya está, no lo dupliques ni lo reescribas.`,
         ]
       : []),
-    "Recordatorios: revisá el journal para no duplicar entradas (buscá el tag uala-id o una coincidencia de fecha/monto/comercio); escribí una entrada por movimiento en el journal correspondiente sin commitear ni pushear; agregá el tag `; uala-id: <ualaId>` en cada transacción; si falta un dato o hay ambigüedad, preguntá en vez de inventar. Mostrá los asientos completos una sola vez y la lista compacta de pendientes, sin ofrecerte a commitear.",
+    "Recordatorios: revisá el journal para no duplicar entradas (buscá el tag uala-id o una coincidencia de fecha/monto/comercio); escribí una entrada por movimiento en el journal correspondiente sin commitear ni pushear; agregá el tag `; uala-id: <ualaId>` en cada transacción; si falta un dato o hay ambigüedad, preguntá en vez de inventar. Mostrá las entradas una sola vez con `show_entries`, sin ofrecerte a commitear.",
   ].join("\n");
 }
 

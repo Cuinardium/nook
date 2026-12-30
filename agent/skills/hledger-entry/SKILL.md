@@ -29,10 +29,10 @@ description: Procedimiento paso a paso para registrar una compra, ingreso o gana
    error es por precios faltantes (`include precios/`), llamá `update_prices`
    y reintentá.
 
-5. **Proponer**: mostrale al usuario el bloque completo de la transacción tal
-   cual quedó escrito, más una línea explicando la categoría elegida si hubo
-   duda. Cerrá con la lista compacta de pendientes (`1. Cafe — $4.500`), sin
-   repetir cuentas y sin ofrecerte a commitear: el usuario da la orden.
+5. **Mostrar**: llamá `show_entries` con las entradas tal cual quedaron
+   escritas y las pendientes de antes. Después, «Anotado.», o una línea con la
+   cuenta que usaste si hubo una duda real. No repitas el asiento en el texto ni te
+   ofrezcas a commitear: el usuario da la orden.
 
 6. **Commitear y pushear**: cuando el usuario lo pide, commiteá localmente
    con git y llamá `push`. La tarjeta del bot pide la confirmación a ciegas;

@@ -5,8 +5,11 @@ import {
   type TelegramInboundResult,
   type TelegramMessage,
 } from "eve/channels/telegram";
+import { calls, turns, type SessionView } from "eve/events";
+import { renderCard, type RenderedCard } from "../lib/cards";
 import { getUserByTelegramId } from "../lib/users";
 import { log } from "../lib/log";
+import { sendCards, sendReply } from "../lib/telegram-reply";
 import { withoutLinkPreviews } from "../lib/telegram-fetch";
 
 // Telegram's `typing` chat action expires after ~5s, so while tool calls run we
@@ -100,6 +103,33 @@ function replyText(
   return fallbackText && fallbackText.length > 0 ? fallbackText : undefined;
 }
 
+const CARD_TOOLS = ["show_entries", "show_balances"];
+
+/**
+ * The cards of the latest turn: the last completed call of each card tool, so
+ * a corrected call replaces the one before it.
+ */
+function turnCards(view: SessionView): RenderedCard[] {
+  const turnId = turns(view).at(-1)?.turnId;
+  if (turnId === undefined) {
+    return [];
+  }
+  return CARD_TOOLS.flatMap((name) => {
+    const call = calls(view, { name, turnId })
+      .filter(({ outcome }) => outcome === "completed")
+      .at(-1);
+    if (!call) {
+      return [];
+    }
+    const card = renderCard(name, call.input);
+    if (!card) {
+      log.warn({ event: "reply.card_unreadable", toolName: name });
+      return [];
+    }
+    return [card];
+  });
+}
+
 export default telegramChannel({
   api: { fetch: withoutLinkPreviews(fetch) },
   uploadPolicy: {
@@ -185,7 +215,18 @@ export default telegramChannel({
         return;
       }
       stopTyping(ctx.channel.telegram);
-      await ctx.channel.telegram.post(text);
+      const cards = turnCards(ctx.view);
+      const result =
+        cards.length > 0
+          ? await sendCards(ctx.channel.telegram, cards, text)
+          : await sendReply(ctx.channel.telegram, text);
+      if (result.mode === "plain" && result.reason !== "too-long") {
+        log.warn({
+          event: "reply.rich_fallback",
+          reason: result.reason,
+          msg: result.detail?.slice(0, 300) ?? null,
+        });
+      }
     },
 
     // A failed turn (a failed session settles its turn as cancelled, so this is
@@ -196,7 +237,7 @@ export default telegramChannel({
         return;
       }
       await ctx.channel.telegram.post(
-        "I hit an error while handling your request. Please try again, rephrase, or reach out if it keeps failing.",
+        "Tuve un error procesando tu pedido. Probá de nuevo o reformulalo; si sigue fallando, avisá.",
       );
     },
 
@@ -206,7 +247,7 @@ export default telegramChannel({
         return;
       }
       await ctx.channel.telegram.post(
-        "This session could not recover from an error. Start a new message to continue.",
+        "La sesión no se pudo recuperar de un error. Mandá un mensaje nuevo para seguir.",
       );
     },
   },
