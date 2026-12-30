@@ -20,7 +20,6 @@ import {
   pullOnly,
   pushPending,
   pushSummary,
-  remoteUalaIds,
 } from "./ledger-repo.ts";
 
 const FILES = { transport: { protocols: "file" } };
@@ -545,39 +544,6 @@ describe("previewPush", () => {
     assert.ok(!summary.includes("\u202E") && !summary.includes("\u0007"));
     assert.match(summary, /… y 42 más/);
     assert.match(summary, /3 transacciones quitadas o cambiadas/);
-  });
-});
-
-describe("remoteUalaIds", () => {
-  it("reads the tags at the remote tip only", async () => {
-    await clone();
-    await forge.commitRemote(
-      "2026/enero.journal",
-      "2026-01-01 a  ; uala-id: abc-1, otro: x\n    ; uala-id:key|2026-01-01|10.5\n    ; no-uala-id: no\n",
-    );
-    await forge.commitRemote("notas.txt", "; uala-id: txt\n");
-    await record("x");
-    await forge.sb("echo '; uala-id: local' >> main.journal");
-
-    assert.deepEqual(
-      await remoteUalaIds(forge.user, FILES),
-      new Set(["abc-1", "key|2026-01-01|10.5"]),
-    );
-  });
-
-  it("fails when HEAD points at a missing branch", async () => {
-    await forge.remote("symbolic-ref", "HEAD", "refs/heads/falta");
-    await assert.rejects(remoteUalaIds(forge.user, FILES), /rama por defecto/);
-  });
-
-  it("is empty for a remote without tags or commits", async () => {
-    assert.equal((await remoteUalaIds(forge.user, FILES)).size, 0);
-    const empty = await createForge("libro", { empty: true });
-    try {
-      assert.equal((await remoteUalaIds(empty.user, FILES)).size, 0);
-    } finally {
-      await empty.cleanup();
-    }
   });
 });
 

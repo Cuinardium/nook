@@ -13,7 +13,6 @@ const {
   nookUserOf,
   registryLabelOf,
   resolveToolUser,
-  telegramAuthForUser,
   telegramUserIdOf,
 } = await import("./caller.ts");
 
@@ -77,12 +76,6 @@ describe("nookUserOf", () => {
 
   it("returns null for an unregistered Telegram user", () => {
     assert.equal(nookUserOf(telegramAuth("1")), null);
-  });
-
-  it("builds the same private-chat identity for proactive sends", () => {
-    const auth = telegramAuthForUser("1001");
-    assert.equal(telegramUserIdOf(auth), "1001");
-    assert.equal(nookUserOf(auth)?.principalId, "ana");
   });
 });
 

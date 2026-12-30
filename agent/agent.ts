@@ -8,9 +8,8 @@ import { getConfig } from "./lib/config.ts";
 // absence, and `|| fallback` also absorbs NaN from garbage values.
 const CONTEXT_TOKENS = Number(process.env.NOOK_MODEL_CONTEXT_TOKENS) || 131072;
 
-// eve sets no per-turn step limit, and the Ualá cron starts turns nobody is
-// watching. A step is one model call plus its tool calls; a full cron batch (25
-// movements) fits even at two steps per movement.
+// eve sets no per-turn step limit. A step is one model call plus its tool
+// calls; a screenshot with 25 movements fits even at two steps per movement.
 const MAX_TURN_STEPS = 60;
 
 // Built lazily on the first model call: authored modules are evaluated at build

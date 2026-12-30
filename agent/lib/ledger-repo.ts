@@ -24,7 +24,6 @@ import type { SandboxSession } from "eve/sandbox";
 import type { ToolModelOutput } from "eve/tools";
 import { z } from "zod";
 import {
-  EmptyRemoteError,
   type ForgeRepo,
   GitError,
   type GitTransport,
@@ -759,41 +758,6 @@ export async function cloneLedger(
     },
     options,
   );
-}
-
-/**
- * Every `uala-id: <id>` tag in the journals at the tip of the remote branch.
- * Reads the forge directly, so what a sandbox claims to have recorded does
- * not count until it is pushed.
- */
-export async function remoteUalaIds(
-  user: NookUser,
-  options: SyncOptions = {},
-): Promise<Set<string>> {
-  try {
-    return await withForgeRepo(
-      user,
-      async (repo) => {
-        const tip = await repo.fetch();
-        // hledger reads tags only inside comments; a value ends at a comma.
-        const found = await repo.grepJournals(tip, ";.*uala-id:");
-        const ids = found.flatMap((line) =>
-          [
-            ...line
-              .slice(line.indexOf(";"))
-              .matchAll(/(?<![\w-])uala-id:([^,]*)/g),
-          ].map((match) => (match[1] ?? "").trim()),
-        );
-        return new Set(ids.filter((id) => id !== ""));
-      },
-      { ...options, depth: 1 },
-    );
-  } catch (err) {
-    if (err instanceof EmptyRemoteError) {
-      return new Set();
-    }
-    throw err;
-  }
 }
 
 /** Last sync queued for each user. */

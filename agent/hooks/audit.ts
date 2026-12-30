@@ -14,7 +14,6 @@ import { log, type LogFields } from "../lib/log";
 import { sessionOwner } from "../lib/owner";
 import { auditProjection as pushAudit } from "../tools/push";
 import { auditProjection as pullAudit } from "../tools/pull";
-import { auditProjection as discardAudit } from "../tools/uala_discard";
 import { auditProjection as updatePricesAudit } from "../tools/update_prices";
 
 /**
@@ -36,7 +35,6 @@ const AUDITED = [
   { name: "push", tag: "ledger.push", project: pushAudit },
   { name: "pull", tag: "ledger.pull", project: pullAudit },
   { name: "update_prices", tag: "ledger.prices", project: updatePricesAudit },
-  { name: "uala_discard", tag: "uala.discard", project: discardAudit },
 ];
 
 type CallIdentity = {

@@ -44,11 +44,6 @@ export class GitError extends Error {
   override name = "GitError";
 }
 
-/** The remote has no commits yet, so there is no branch to follow. */
-export class EmptyRemoteError extends GitError {
-  override name = "EmptyRemoteError";
-}
-
 export type Commit = { sha: string; subject: string };
 
 export type PendingChanges = {
@@ -76,8 +71,6 @@ export type ForgeRepo = {
   pendingChanges(base: string, tip: string): Promise<PendingChanges>;
   /** Fast-forward push of exactly `sha`. False when the remote moved. */
   push(sha: string): Promise<boolean>;
-  /** Lines matching an extended regexp in the *.journal files at `sha`. */
-  grepJournals(sha: string, pattern: string): Promise<string[]>;
 };
 
 /** The registry URL, without any userinfo someone may have typed into it. */
@@ -137,7 +130,7 @@ type GitOutput = { code: number; stdout: string; stderr: string };
 export async function withForgeRepo<T>(
   user: NookUser,
   fn: (repo: ForgeRepo) => Promise<T>,
-  options: { transport?: GitTransport; depth?: number } = {},
+  options: { transport?: GitTransport } = {},
 ): Promise<T> {
   const { protocols } = options.transport ?? HTTPS_ONLY;
   const url = remoteUrl(user);
@@ -238,7 +231,7 @@ export async function withForgeRepo<T>(
     const head = await git(["ls-remote", "--symref", url], { network: true });
     const branch = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(head)?.[1];
     if (!head.trim()) {
-      throw new EmptyRemoteError("el repo remoto está vacío");
+      throw new GitError("el repo remoto está vacío");
     }
     if (!branch) {
       throw new GitError("el repo remoto no tiene una rama por defecto");
@@ -249,9 +242,8 @@ export async function withForgeRepo<T>(
       branch,
 
       async fetch() {
-        const depth = options.depth ? [`--depth=${options.depth}`] : [];
         await git(
-          inRepo("fetch", "--quiet", "--no-tags", ...depth, url, `+${ref}:${ref}`),
+          inRepo("fetch", "--quiet", "--no-tags", url, `+${ref}:${ref}`),
           { network: true },
         );
         return (await git(inRepo("rev-parse", ref))).trim();
@@ -364,16 +356,6 @@ export async function withForgeRepo<T>(
           return false;
         }
         throw new GitError(text.trim());
-      },
-
-      async grepJournals(sha, pattern) {
-        const out = await run(
-          inRepo("grep", "-h", "--text", "-E", "-e", pattern, sha, "--", "*.journal"),
-        );
-        if (out.code > 1) {
-          throw new GitError(out.stderr.trim());
-        }
-        return nonEmptyLines(out.stdout);
       },
     });
   } finally {
